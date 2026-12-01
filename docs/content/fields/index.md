@@ -23,6 +23,7 @@ The values are written as JSON:
 | `TimeField`                                         | string, to the millisecond: `"12:34:56.789"`                               |
 | `DurationField`                                     | string, in ISO 8601: `"P1DT02H00M03S"`                                     |
 | `JSONField`                                         | the JSON value                                                             |
+| `ArrayField`                                        | array, its items typed, bounded and coded as its base field                |
 | `ForeignKey`                                        | the primary key of the referenced row, see [foreign keys](foreign-keys.md) |
 | `FileField`, `ImageField`                           | the URL of the file, see [files](files.md)                                 |
 
@@ -90,6 +91,8 @@ whose `title` is the label:
   "x-ogc-propertySeq": 3
 }
 ```
+
+The choices of the base field of an `ArrayField` are given the same way, in its `items`.
 
 The labels are written in the language Django activates for the request, as the titles of the properties are: with
 `LocaleMiddleware`, the one its `Accept-Language` header asks for. The [queryables](../usage/filtering.md#queryables)

@@ -46,7 +46,7 @@ from django.http import HttpRequest
 from django.utils.functional import lazystr
 from ninja import Field, ModelSchema, Schema
 from ninja.errors import ValidationError
-from ninja.orm.fields import get_schema_field, title_if_lower
+from ninja.orm.fields import TYPES, get_schema_field, title_if_lower
 from ninja.schema import NinjaGenerateJsonSchema
 from pydantic import ConfigDict, TypeAdapter, ValidationError as PydanticValidationError, field_serializer
 from pydantic.config import ExtraValues
@@ -1016,6 +1016,16 @@ def flatten_types(props: dict, annotation, required: bool) -> None:
 
 def describe_field(field: ModelField, props: dict, annotation) -> None:
     """Complete the schema of a property with what its field tells: its choices, its format and its bounds."""
+    # the items of an array, described as its base field: ninja types an ArrayField as a list of anything
+    # (vitalik/django-ninja#1759 would type its items). The array a field generates too, and those an annotation
+    # outputs, whose base field is bound to no model. Typed as ninja's TYPES type the internal type of the base field,
+    # left as they are for another, such as a field registered by its class, and with a single type, never null, as
+    # the properties are
+    array = getattr(field, "output_field", field)
+    if array.get_internal_type() == "ArrayField" and (item_type := TYPES.get(array.base_field.get_internal_type())):
+        props["items"] = TypeAdapter(item_type).json_schema(schema_generator=NinjaGenerateJsonSchema)
+        flatten_types(props["items"], item_type, required=False)
+        describe_field(array.base_field, props["items"], item_type)
     # the choices as an inline codelist, in the "codelist-inline" profile of Part 5: a schema for each, its value as
     # it is served as its "const", and its label as its "title", left lazy for the schema to be dumped in the language
     # of the request, and a string, which JSON Schema wants and Django leaves a label as it is given

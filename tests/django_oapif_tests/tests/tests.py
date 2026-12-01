@@ -11,14 +11,15 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.contrib.gis.db.models import Extent
+from django.contrib.gis.db.models import Extent, PointField
 from django.contrib.gis.db.models.functions import NumPoints, Transform
 from django.contrib.gis.geos import LineString
+from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, models
-from django.db.models import FloatField, Func, Max, Min
+from django.db.models import FloatField, Func, Max, Min, Value
 from django.middleware.csrf import CSRF_SECRET_LENGTH
 from django.test import Client, RequestFactory, modify_settings
 from django.test.testcases import TestCase
@@ -841,6 +842,38 @@ class TestSchema(TestCase):
                 self.assertEqual((properties["kind"]["type"], properties["level"]["type"]), ("string", "integer"))
                 self.assertNotIn("enum", properties["kind"])
                 self.assertNotIn("oneOf", properties["score"])
+
+    def test_schema_array_items_are_described_by_their_base_field(self):
+        # their type, their choices and their bounds, in the queryables too
+        tags = {
+            "type": "string",
+            "maxLength": 6,
+            "oneOf": [{"const": "old", "title": "Old"}, {"const": "listed", "title": "Listed"}],
+        }
+        for resource in ("schema", "queryables"):
+            with self.subTest(resource=resource):
+                url = f"{collections_url}/tests.layerwithconstraints/{resource}"
+                properties = self.client.get(url).json()["properties"]
+
+                self.assertEqual((properties["tags"]["type"], properties["tags"]["items"]), ("array", tags))
+
+    def test_schema_array_items_of_generated_and_annotated_arrays(self):
+        # a generated field gives the internal type of the array it outputs, and an annotation outputs an array whose
+        # base field is bound to no model: their items are described all the same, and left as they are for a base
+        # field ninja does not type
+        generated = models.GeneratedField(
+            expression=Value(["old"]), output_field=ArrayField(models.CharField(max_length=6)), db_persist=True
+        )
+        for field, items in (
+            (generated, {"type": "string", "maxLength": 6}),
+            (ArrayField(models.CharField(max_length=6)), {"type": "string", "maxLength": 6}),
+            (ArrayField(PointField()), {}),
+        ):
+            with self.subTest(field=field):
+                props = {"type": "array", "items": {}}
+                describe_field(field, props, list)
+
+                self.assertEqual(props["items"], items)
 
     @modify_settings(MIDDLEWARE={"append": "django.middleware.locale.LocaleMiddleware"})
     def test_schema_choices_are_titled_in_the_language_of_the_request(self):
