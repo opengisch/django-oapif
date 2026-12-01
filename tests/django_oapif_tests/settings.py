@@ -42,6 +42,8 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "django.contrib.gis",
+    # the ArrayField of a test model
+    "django.contrib.postgres",
     "django_oapif",
     "django_oapif_tests.tests",
     "computedfields",

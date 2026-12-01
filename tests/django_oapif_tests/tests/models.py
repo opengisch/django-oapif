@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from django.contrib.gis.db import models
+from django.contrib.postgres.fields import ArrayField
 from django.core.validators import MaxValueValidator, MinLengthValidator, MinValueValidator, RegexValidator
 
 # lazy, as in real models: the verbose names become the titles of the schema, which has to render them
@@ -232,3 +233,5 @@ class LayerWithConstraints(models.Model):
     website = models.URLField(null=True, blank=True)
     email = models.EmailField(null=True, blank=True)
     address = models.GenericIPAddressField(protocol="IPv4", null=True, blank=True)
+    # the type and the choices of its items, which its base field holds
+    tags = ArrayField(models.CharField(max_length=6, choices=[("old", "Old"), ("listed", "Listed")]), default=list)
