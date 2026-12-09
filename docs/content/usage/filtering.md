@@ -29,7 +29,7 @@ not supported.
 
 | Conformance class             | Expressions                                                                          |
 |-------------------------------|--------------------------------------------------------------------------------------|
-| Basic CQL2                    | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, `DATE('…')`, `TIMESTAMP('…')` |
+| Basic CQL2                    | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, `TRUE`, `FALSE`, `INCLUDE`, `EXCLUDE`, `DATE('…')`, `TIMESTAMP('…')` |
 | Advanced comparison operators | `[NOT] LIKE`, `[NOT] BETWEEN`, `[NOT] IN`                                            |
 | Case-insensitive comparison   | `CASEI(…)`, with `=`, `<>`, `LIKE` and `IN`                                          |
 | Basic spatial functions       | `S_INTERSECTS`, with `POINT`, `LINESTRING`, `POLYGON`, their multi-parts and `BBOX`  |

@@ -26,7 +26,7 @@
 //
 // The cql2_text grammar of pygeofilter, with the fixes of geopython/pygeofilter#170, #171 and #172 until a release
 // has them. The bbox alternative of the spatial predicates is left out: a bbox is a literal already, and lark
-// reported the conflict of the two.
+// reported the conflict of the two. A boolean literal is a condition too, which pygeofilter does not parse either.
 // ------------------------------------------------------------------------------
 
 ?start: condition
@@ -69,6 +69,10 @@
           | "EXCLUDE"i                                                       -> exclude
           | spatial_predicate
           | temporal_predicate
+          // a boolean literal, as booleanPrimary of the CQL2 BNF allows: through expression, as lark otherwise reports
+          // a reduce/reduce collision with "(" expression ")" of atom. The shift/reduce conflict this leaves on ")" is
+          // resolved by shifting, after which a parenthesised expression can still become a condition
+          | expression                                                       -> boolean_predicate
 
 
 ?temporal_predicate: expression _binary_temporal_predicate_func expression -> binary_temporal_predicate

@@ -6,6 +6,7 @@ the ORM as it is, relations included, reads a BBOX in the CRS of the geometries,
 match the null values, which neither CQL2 nor QGIS do.
 """
 
+import logging
 import os
 import re
 import struct
@@ -17,7 +18,7 @@ from operator import and_, or_
 from django.contrib.gis.db.models import GeometryField
 from django.contrib.gis.geos import GEOSException, GEOSGeometry, Polygon
 from django.db.models import F, Field, Q
-from lark import Lark, v_args
+from lark import Lark, logger, v_args
 from lark.exceptions import LarkError
 from pygeofilter import ast, values
 from pygeofilter.parsers.cql2_text import parser as cql2_text
@@ -54,6 +55,10 @@ SPATIAL = {
 MIRRORED = {"lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte", "contains": "within", "within": "contains"}
 # a bool is an int, and a datetime a date
 LITERALS = (str, int, float, date)
+# the lookups of TRUE and FALSE. Q() would not do for MATCH_ALL: Django drops an empty Q when combining, so TRUE OR x
+# would only match x
+MATCH_ALL = Q(pk__isnull=False)
+MATCH_NONE = Q(pk__in=[])
 
 
 # cql2.lark, this transformer and parser() go once a release of pygeofilter has its pull requests #170, #171 and
@@ -72,6 +77,13 @@ class Transformer(cql2_text.CQLTransformer):
         half = len(coordinates) // 2
         return values.Envelope(coordinates[0], coordinates[half], coordinates[1], coordinates[half + 1])
 
+    @v_args(inline=True)
+    def boolean_predicate(self, value):
+        # an expression as a condition, which only a boolean literal is: TRUE is INCLUDE, and FALSE is EXCLUDE
+        if not isinstance(value, bool):
+            raise FilterError(f"Expected a condition, not {value!r}")
+        return ast.Include(not_=not value)
+
 
 @cache
 def parser() -> Lark:
@@ -79,7 +91,14 @@ def parser() -> Lark:
     parsers = os.path.dirname(os.path.dirname(cql2_text.__file__))
     with open(os.path.join(os.path.dirname(__file__), "cql2.lark")) as file:
         grammar = file.read()
-    return Lark(grammar, parser="lalr", maybe_placeholders=False, transformer=Transformer(), import_paths=[parsers])
+    # pygeofilter has lark log at the debug level, which would report the shift/reduce conflict on ")" that the
+    # grammar leaves on purpose
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        return Lark(grammar, parser="lalr", maybe_placeholders=False, transformer=Transformer(), import_paths=[parsers])
+    finally:
+        logger.setLevel(level)
 
 
 def parse(text: str):
@@ -163,6 +182,8 @@ class Translator:
         if isinstance(node, (ast.And, ast.Or)):
             lhs, rhs = self.condition(node.lhs, negated), self.condition(node.rhs, negated)
             return lhs | rhs if isinstance(node, ast.Or) != negated else lhs & rhs
+        if isinstance(node, ast.Include):
+            return MATCH_ALL if node.not_ == negated else MATCH_NONE
         if isinstance(node, ast.IsNull):
             prop = self.property(self.operand(node.lhs))
             return Q(**{f"{prop.path}__isnull": node.not_ == negated})

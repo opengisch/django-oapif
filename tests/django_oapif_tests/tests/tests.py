@@ -3333,6 +3333,32 @@ class TestFilter(TestCase):
     def test_filter_and_bbox_both_apply(self):
         self.assertEqual(self.matches("field_int >= 1", bbox="8.4,47.3,8.7,47.5"), ["b"])
 
+    def test_boolean_literals(self):
+        # a condition in CQL2, and the filter of a rule-based renderer with an ELSE rule, which QGIS sends when
+        # selecting features by clicking
+        everything = ["a", "b", "c", "d"]
+        self.assert_matches((
+            ("TRUE", everything),
+            ("true", everything),
+            ("(TRUE)", everything),
+            ("((TRUE))", everything),
+            ("FALSE", []),
+            ("(FALSE)", []),
+            ("NOT TRUE", []),
+            ("NOT FALSE", everything),
+            ("TRUE AND field_int = 1", ["a"]),
+            # not an empty Q(), which Django would drop from the OR
+            ("TRUE OR field_int = 1", everything),
+            ("FALSE OR field_int = 1", ["a"]),
+            ("FALSE AND field_int = 1", []),
+            ("NOT (FALSE OR field_int = 1)", ["b", "d"]),
+            ("INCLUDE", everything),
+            ("EXCLUDE", []),
+            ("(field_int) = 1", ["a"]),
+            ("field_bool = FALSE", ["b"]),
+        ))
+        self.assertEqual(self.matches("TRUE", bbox="8.4,47.3,8.7,47.5"), ["b"])
+
     def test_pages_keep_the_filter(self):
         page = self.get("field_int >= 1", limit=1).json()
         next_url = next(link["href"] for link in page["links"] if link["rel"] == "next")
@@ -3374,6 +3400,12 @@ class TestFilter(TestCase):
             ("point__field_str_0 = 'x'", "tests.layerwithforeignkey", {}),
             ("point LIKE 'a%'", "tests.layerwithforeignkey", {}),
             ("S_INTERSECTS(geom,BBOX(0,0,1,1))", "tests.nogeom_10fields", {}),
+            # expressions that are not conditions, unlike a boolean literal
+            ("5", "tests.point_2056_10fields", {}),
+            ("field_int", "tests.point_2056_10fields", {}),
+            ("field_bool", "tests.point_2056_10fields", {}),
+            ("'abc'", "tests.point_2056_10fields", {}),
+            ("TRUE TRUE", "tests.point_2056_10fields", {}),
         ):
             with self.subTest(filter=filter_expr, collection=collection):
                 response = self.get(filter_expr, collection, **params)
