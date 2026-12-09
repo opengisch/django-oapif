@@ -6,7 +6,7 @@ The fields of a model are the properties of its features, except its geometry fi
 ## Properties
 
 Every field is served as a property, the primary key included, in the order the model declares them,
-unless the [options](../usage/collections.md#options) of the collection choose others. The primary key is also the `id` of the feature, as a string. Reverse relations are not served.
+unless the [options](../usage/collections.md#options) of the collection choose others. The primary key, or the [`id_field`](../usage/collections.md#feature-ids-and-entity-tags) of the collection, is also the `id` of the feature, as a string. Reverse relations are not served.
 
 The values are written as JSON:
 
@@ -34,7 +34,8 @@ Dates, times and durations are written as Django's `DjangoJSONEncoder` writes th
 A `POST` or a `PUT` takes the properties of a whole feature: those of the fields that have no default and
 cannot be null are required. A `PATCH` takes only the properties it changes.
 
-Read-only fields are served, but not written: the fields of files, generated fields, and those listed in
+Read-only fields are served, but not written: the fields of files, generated fields, the
+[`id_field` and the `etag_field`](../usage/collections.md#feature-ids-and-entity-tags), and those listed in
 `readonly_fields`. A write that carries a read-only field, or a property that the collection does not have,
 is rejected with a `422 Unprocessable Content`, as is a write with an invalid value. A client that writes
 back a feature it has read has to leave out its read-only properties.
@@ -48,8 +49,8 @@ change the feature of the URL.
 `/collections/{collectionId}/schema` returns the [JSON Schema](https://json-schema.org/) of the features of a
 collection, as defined by [OGC API - Features - Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html): the type and
 format of each property, its bounds, length, pattern and [choices](#choices), its position, the required and
-read-only ones, the primary key, with the `id` role, and the geometry, with the `primary-geometry` role and its type
-as `format`:
+read-only ones, the primary key or the `id_field`, with the `id` role, and the geometry, with the `primary-geometry`
+role and its type as `format`:
 
 ```json
 {

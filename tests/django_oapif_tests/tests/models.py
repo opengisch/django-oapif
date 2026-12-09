@@ -235,3 +235,18 @@ class LayerWithConstraints(models.Model):
     address = models.GenericIPAddressField(protocol="IPv4", null=True, blank=True)
     # the type and the choices of its items, which its base field holds
     tags = ArrayField(models.CharField(max_length=6, choices=[("old", "Old"), ("listed", "Listed")]), default=list)
+
+
+class Versioned(models.Model):
+    # a feature kept in versions, as a cadastral survey keeps them: a change saves a copy of the row, under a key and a
+    # tag of its own, while the feature is the object that its versions share
+    feature = models.UUIDField(default=uuid.uuid4)
+    tag = models.UUIDField(default=uuid.uuid4)
+    current = models.BooleanField(default=True)
+    name = models.CharField(max_length=255, null=True, blank=True)
+
+
+class LayerWithVersionedReference(models.Model):
+    # a key to a version, served as the feature it is a version of
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    versioned = models.ForeignKey(Versioned, null=True, blank=True, on_delete=models.CASCADE)

@@ -1,3 +1,5 @@
+import uuid
+
 from django.db.models import F
 from django.db.models.functions import Length
 
@@ -16,6 +18,7 @@ from .models import (
     LayerWithForeignKey,
     LayerWithOrdering,
     LayerWithVariousTypes,
+    LayerWithVersionedReference,
     Line_2056_10fields,
     MandatoryField,
     NoGeom_10fields,
@@ -24,6 +27,7 @@ from .models import (
     Point_2056_Empty,
     Polygon_2056,
     SecretLayer,
+    Versioned,
 )
 
 oapif = OAPIF(auth=[BasicAuth(), DjangoAuth()])
@@ -46,6 +50,7 @@ oapif.register_collection(LayerWithVariousTypes, AnonReadOnlyCollection)
 oapif.register_collection(Arc_2056_10fields, AnonReadOnlyCollection)
 oapif.register_collection(CurvePolygon_2056, AnonReadOnlyCollection)
 oapif.register_collection(LayerWithConstraints, AnonReadOnlyCollection)
+oapif.register_collection(LayerWithVersionedReference, AnonReadOnlyCollection)
 
 
 @oapif.register(Point_2056_10fields)
@@ -76,3 +81,23 @@ class LayerWithForeignKeyPointCollection(AnonReadOnlyCollection):
 
     def get_queryables(self, request):
         return (*super().get_queryables(request), "point_label", "point_label_length", "point_geom")
+
+
+@oapif.register(Versioned)
+class VersionedCollection(AnonReadOnlyCollection):
+    """The current versions, identified by the feature they are versions of, and tagged with their own tag."""
+
+    id_field = "feature"
+    etag_field = "tag"
+    exclude = ("current",)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(current=True)
+
+    def save_model(self, request, obj, change):
+        if change:
+            # a new version replaces the row
+            Versioned.objects.filter(pk=obj.pk).update(current=False)
+            obj.pk = None
+            obj.tag = uuid.uuid4()
+        super().save_model(request, obj, change)

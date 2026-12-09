@@ -3,6 +3,8 @@ import decimal
 import json
 import logging
 import re
+import threading
+import time
 import uuid
 from html.parser import HTMLParser
 from typing import Annotated
@@ -15,14 +17,14 @@ from django.contrib.gis.db.models import Extent, PointField
 from django.contrib.gis.db.models.functions import NumPoints, Transform
 from django.contrib.gis.geos import LineString
 from django.contrib.postgres.fields import ArrayField
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
 from django.core.management import call_command
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import connection, models
+from django.db import connection, connections, models
 from django.db.models import FloatField, Func, Max, Min, Value
 from django.middleware.csrf import CSRF_SECRET_LENGTH
 from django.test import Client, RequestFactory, modify_settings
-from django.test.testcases import TestCase
+from django.test.testcases import TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext, isolate_apps
 from django.utils import translation
 from django.utils.crypto import get_random_string
@@ -35,13 +37,15 @@ from django_oapif_tests.tests.models import (
     LayerWithForeignKey,
     LayerWithOrdering,
     LayerWithVariousTypes,
+    LayerWithVersionedReference,
     NoGeom_10fields,
     Point_2056_10fields,
     Point_2056_Empty,
+    Versioned,
 )
 from django_oapif_tests.tests.oapif import oapif
 from ninja import Schema
-from ninja.errors import ValidationError as NinjaValidationError
+from ninja.errors import HttpError, ValidationError as NinjaValidationError
 from ninja.responses import NinjaJSONEncoder
 from pydantic import AfterValidator, ValidationError as PydanticValidationError
 
@@ -3521,3 +3525,496 @@ class TestConformance(TestCase):
 
                 self.assertLessEqual({"place", "coordRefSys"}, members(body))
                 self.assertFalse({"place", "coordRefSys"} & members(response))
+
+
+def versioned_feature(**properties) -> dict:
+    return {"type": "Feature", "geometry": None, "properties": properties}
+
+
+class TestFeatureIds(TestCase):
+    """A collection serving its features by an id_field: versions, identified by the feature that they share."""
+
+    url = f"{collections_url}/tests.versioned/items"
+    references_url = f"{collections_url}/tests.layerwithversionedreference/items"
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("populate_users")
+        cls.demo_editor = User.objects.get(username="demo_editor")
+        cls.feature = uuid.uuid4()
+        cls.replaced = Versioned.objects.create(feature=cls.feature, name="v1", current=False)
+        cls.current = Versioned.objects.create(feature=cls.feature, name="v2")
+        cls.other = Versioned.objects.create(name="other")
+
+    def setUp(self):
+        self.client.force_login(user=self.demo_editor)
+
+    def test_features_are_identified_by_the_id_field(self):
+        for params in ({}, {"profile": "jsonfg"}):
+            with self.subTest(**params):
+                response = self.client.get(self.url, params)
+
+                self.assertEqual(response.status_code, 200)
+                features = {feature["id"]: feature["properties"]["id"] for feature in response.json()["features"]}
+                self.assertEqual(features, {str(self.feature): self.current.pk, str(self.other.feature): self.other.pk})
+
+    def test_item_url_is_looked_up_by_the_id_field(self):
+        url = f"{self.url}/{self.feature}"
+
+        read = self.client.get(url)
+        options = self.client.options(url)
+        changed = self.client.patch(url, versioned_feature(name="v3"), headers=headers, content_type="application/json")
+        missing = self.client.get(f"{self.url}/{uuid.uuid4()}")
+        deleted = self.client.delete(url)
+
+        self.assertEqual((read.status_code, read.json()["id"]), (200, str(self.feature)))
+        self.assertEqual(read.json()["properties"]["id"], self.current.pk)
+        self.assertIn("PATCH", options["Allow"])
+        self.assertEqual((changed.status_code, changed.json()["id"]), (200, str(self.feature)))
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(Versioned.objects.filter(feature=self.feature, current=True).exists())
+
+    def test_item_id_is_resolved_before_it_is_looked_up(self):
+        alias = uuid.uuid4()
+
+        def resolve_item_id(request, item_id):
+            return str(self.feature) if item_id == str(alias) else item_id
+
+        with patch.object(oapif.collections["tests.versioned"], "resolve_item_id", resolve_item_id):
+            response = self.client.get(f"{self.url}/{alias}")
+
+        self.assertEqual((response.status_code, response.json()["id"]), (200, str(self.feature)))
+
+    def test_a_change_keeps_the_id_of_the_feature(self):
+        # saved on a new version, under a key of its own
+        url = f"{self.url}/{self.feature}"
+        for method, name in ((self.client.put, "v3"), (self.client.patch, "v4")):
+            with self.subTest(method=method.__name__):
+                replaced = Versioned.objects.get(feature=self.feature, current=True)
+
+                response = method(url, versioned_feature(name=name), headers=headers, content_type="application/json")
+
+                version = Versioned.objects.get(feature=self.feature, current=True)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotEqual(version.pk, replaced.pk)
+                self.assertEqual(response.json()["id"], str(self.feature))
+                self.assertEqual(
+                    response.json()["properties"],
+                    {"id": version.pk, "feature": str(self.feature), "tag": str(version.tag), "name": name},
+                )
+
+    def test_the_id_and_the_etag_are_kept_by_the_server(self):
+        # a PUT leaving them out gave them their default, a fresh UUID, which changed the id of the feature
+        collection = oapif.collections["tests.versioned"]
+        url = f"{self.url}/{self.feature}"
+
+        def save_model(request, obj, change):
+            obj.save()
+
+        with patch.object(collection, "save_model", save_model):
+            put = self.client.put(url, versioned_feature(name="v3"), headers=headers, content_type="application/json")
+        written = [
+            method(
+                url, versioned_feature(**{name: str(uuid.uuid4())}), headers=headers, content_type="application/json"
+            )
+            for method in (self.client.put, self.client.patch)
+            for name in ("feature", "tag")
+        ]
+        created = self.client.post(
+            self.url, versioned_feature(feature=str(uuid.uuid4())), headers=headers, content_type="application/json"
+        )
+        properties = self.client.get(f"{collections_url}/tests.versioned/schema").json()["properties"]
+
+        self.assertEqual(put.status_code, 200)
+        stored = Versioned.objects.get(pk=self.current.pk)
+        self.assertEqual((stored.feature, stored.tag, stored.name), (self.feature, self.current.tag, "v3"))
+        self.assertEqual([response.status_code for response in written], [422, 422, 422, 422])
+        self.assertEqual(created.status_code, 422)
+        self.assertEqual((properties["feature"]["readOnly"], properties["tag"]["readOnly"]), (True, True))
+
+    def test_created_item_is_located_by_the_id_field(self):
+        created = self.client.post(
+            self.url, versioned_feature(name="new"), headers=headers, content_type="application/json"
+        )
+
+        row = Versioned.objects.get(name="new")
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created["Location"], f"http://testserver{self.url}/{row.feature}")
+        self.assertEqual(created.json()["id"], str(row.feature))
+
+    def test_created_item_is_located_by_the_row_saved(self):
+        # save_model() saving the feature on another row leaves its key on the item, not its id_field
+        def save_as_another_row(request, obj, change):
+            obj.pk = Versioned.objects.create(name="saved").pk
+
+        with patch.object(oapif.collections["tests.versioned"], "save_model", save_as_another_row):
+            created = self.client.post(
+                self.url, versioned_feature(name="sent"), headers=headers, content_type="application/json"
+            )
+
+        row = Versioned.objects.get(name="saved")
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created["Location"], f"http://testserver{self.url}/{row.feature}")
+        self.assertEqual(created.json()["id"], str(row.feature))
+
+    def test_schemas_give_the_id_role_to_the_id_field(self):
+        for resource in ("schema", "queryables"):
+            with self.subTest(resource=resource):
+                properties = self.client.get(f"{collections_url}/tests.versioned/{resource}").json()["properties"]
+
+                self.assertEqual(properties["feature"]["x-ogc-role"], "id")
+                self.assertNotIn("x-ogc-role", properties["id"])
+
+    def test_pages_link_the_features_by_the_id_field(self):
+        browser = {"Accept": "text/html"}
+
+        items = self.client.get(self.url, headers=browser).content.decode()
+        item = self.client.get(f"{self.url}/{self.feature}", headers=browser).content.decode()
+
+        self.assertIn(f'href="http://testserver{self.url}/{self.feature}"', items)
+        self.assertIn("<th>feature</th>", items)
+        self.assertIn(f"<h1>{self.feature}</h1>", item)
+
+    @requires_arrow
+    def test_geoarrow_serves_a_reference_as_the_id_field(self):
+        LayerWithVersionedReference.objects.create(versioned=self.replaced)
+        arrow = {"Accept": "application/vnd.apache.arrow.stream"}
+
+        references = pa.ipc.open_stream(self.client.get(self.references_url, headers=arrow).content).read_all()
+
+        self.assertEqual(references.column("versioned").to_pylist(), [str(self.feature)])
+
+    def test_reference_is_served_as_the_id_field_in_one_query(self):
+        LayerWithVersionedReference.objects.create(versioned=self.replaced)
+
+        def read():
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(self.references_url)
+            return len(queries), [feature["properties"]["versioned"] for feature in response.json()["features"]]
+
+        one, _ = read()
+        LayerWithVersionedReference.objects.create(versioned=self.other)
+        LayerWithVersionedReference.objects.create(versioned=None)
+        three, references = read()
+
+        self.assertEqual(one, three)
+        self.assertCountEqual(references, [str(self.feature), str(self.other.feature), None])
+
+    def test_reference_schema_follows_the_id_field(self):
+        # the key of a version is an integer, its feature a UUID
+        url = f"{collections_url}/tests.layerwithversionedreference/schema"
+        versioned = self.client.get(url).json()["properties"]["versioned"]
+        queryable = self.client.get(url.replace("/schema", "/queryables")).json()["properties"]["versioned"]
+
+        self.assertEqual((versioned["type"], versioned["format"]), ("string", "uuid"))
+        self.assertEqual((versioned["x-ogc-role"], versioned["x-ogc-collectionId"]), ("reference", "tests.versioned"))
+        self.assertEqual((queryable["type"], queryable["format"]), ("string", "uuid"))
+
+    def test_filters_compare_a_reference_with_the_id_field(self):
+        # as QGIS filters the children of a feature in a relation editor, by the id it read: compared with the key of
+        # the version, it matched none
+        replaced = LayerWithVersionedReference.objects.create(versioned=self.replaced)
+        current = LayerWithVersionedReference.objects.create(versioned=self.current)
+        other = LayerWithVersionedReference.objects.create(versioned=self.other)
+        none = LayerWithVersionedReference.objects.create(versioned=None)
+        for filter_expr, expected in (
+            (f"versioned = '{self.feature}'", [replaced, current]),
+            (f"'{self.feature}' = versioned", [replaced, current]),
+            (f"versioned <> '{self.feature}'", [other]),
+            (f"versioned IN ('{self.feature}', '{self.other.feature}')", [replaced, current, other]),
+            (f"versioned NOT IN ('{self.other.feature}')", [replaced, current]),
+            ("versioned IS NULL", [none]),
+            ("versioned IS NOT NULL", [replaced, current, other]),
+            # the key of a version is no id of a feature
+            (f"versioned = {self.current.pk}", []),
+        ):
+            with self.subTest(filter=filter_expr):
+                response = self.client.get(self.references_url, {"filter": filter_expr})
+
+                self.assertEqual(response.status_code, 200)
+                ids = [feature["id"] for feature in response.json()["features"]]
+                self.assertCountEqual(ids, [str(row.pk) for row in expected])
+
+    def test_reference_is_written_as_the_id_field(self):
+        alias = uuid.uuid4()
+
+        def post(value):
+            feature = versioned_feature(versioned=str(value))
+            return self.client.post(self.references_url, feature, headers=headers, content_type="application/json")
+
+        def resolve_item_id(request, item_id):
+            return str(self.other.feature) if item_id == str(alias) else item_id
+
+        created, missing, by_key = post(self.feature), post(uuid.uuid4()), post(self.current.pk)
+        with patch.object(oapif.collections["tests.versioned"], "resolve_item_id", resolve_item_id):
+            resolved = post(alias)
+
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["properties"]["versioned"], str(self.feature))
+        # the current version of the feature
+        self.assertEqual(LayerWithVersionedReference.objects.get(pk=created.json()["id"]).versioned, self.current)
+        self.assertEqual(LayerWithVersionedReference.objects.get(pk=resolved.json()["id"]).versioned, self.other)
+        self.assertEqual(missing.status_code, 422)
+        self.assertEqual(by_key.status_code, 422)
+
+    def test_reference_is_written_by_its_name_only(self):
+        # the annotation the property is read from was taken for it
+        feature = versioned_feature(_oapif_versioned=str(self.feature))
+
+        response = self.client.post(self.references_url, feature, headers=headers, content_type="application/json")
+
+        self.assertEqual(response.status_code, 422)
+        self.assertFalse(LayerWithVersionedReference.objects.exists())
+
+    def test_reference_written_back_is_kept(self):
+        # to a version replaced since, which no collection serves, but served as the feature that its current version
+        # also is
+        item = LayerWithVersionedReference.objects.create(versioned=self.replaced)
+        url = f"{self.references_url}/{item.pk}"
+        feature = self.client.get(url).json()
+
+        kept = self.client.put(url, feature, headers=headers, content_type="application/json")
+        item.refresh_from_db()
+        kept_reference = item.versioned
+        changed = versioned_feature(versioned=str(self.other.feature))
+        moved = self.client.patch(url, changed, headers=headers, content_type="application/json")
+        item.refresh_from_db()
+
+        self.assertEqual((kept.status_code, kept_reference), (200, self.replaced))
+        self.assertEqual((moved.status_code, item.versioned), (200, self.other))
+
+    def test_collections_of_a_model_agree_on_its_id_field(self):
+        class ByName(AnonReadOnlyCollection):
+            id = "tests.versioned_by_name"
+            id_field = "name"
+
+        referencing = oapif.collections["tests.layerwithversionedreference"]
+        with patch.dict(oapif.collections, {ByName.id: ByName(Versioned)}), self.assertRaises(ImproperlyConfigured):
+            referencing.reference_id_fields()
+
+
+class TestEtags(TestCase):
+    """The entity tags of the versions, which a write sends back in If-Match not to overwrite a newer one unseen."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("populate_users")
+        cls.demo_editor = User.objects.get(username="demo_editor")
+        cls.demo_viewer = User.objects.get(username="demo_viewer")
+
+    def setUp(self):
+        self.client.force_login(user=self.demo_editor)
+        self.version = Versioned.objects.create(name="v1")
+        self.url = f"{collections_url}/tests.versioned/items/{self.version.feature}"
+
+    def write(self, method: str, url: str, if_match: str | None = None, **properties):
+        """A write of a version, with an If-Match header or without."""
+        request_headers = headers if if_match is None else headers | {"If-Match": if_match}
+        if method == "delete":
+            return self.client.delete(url, headers=request_headers)
+        feature = versioned_feature(**(properties or {"name": "changed"}))
+        return getattr(self.client, method)(url, feature, headers=request_headers, content_type="application/json")
+
+    def test_collection_without_the_attributes_is_unchanged(self):
+        point = Point_2056_10fields.objects.create(geom="SRID=2056;POINT(2600000 1200000)")
+        url = f"{collections_url}/tests.point_2056_10fields/items/{point.pk}"
+        stale = headers | {"If-Match": '"stale"'}
+
+        read = self.client.get(url)
+        changed = self.client.patch(
+            url, {"type": "Feature", "properties": {"field_str_0": "x"}}, headers=stale, content_type="application/json"
+        )
+        deleted = self.client.delete(url, headers=stale)
+        schema = self.client.get(f"{collections_url}/tests.point_2056_10fields/schema").json()["properties"]
+
+        self.assertEqual((read.status_code, read.json()["id"]), (200, str(point.pk)))
+        self.assertEqual((changed.status_code, deleted.status_code), (200, 200))
+        self.assertNotIn("ETag", read.headers)
+        self.assertNotIn("ETag", changed.headers)
+        self.assertEqual(schema["id"]["x-ogc-role"], "id")
+        self.assertNotIn("etag", [prop.get("x-ogc-role") for prop in schema.values()])
+
+    def test_an_item_is_served_with_its_etag(self):
+        requests = [{"headers": {"Accept": "application/geo+json"}}, {"data": {"profile": "jsonfg"}}]
+        if ARROW_AVAILABLE:
+            requests.append({"headers": {"Accept": "application/vnd.apache.arrow.stream"}})
+        for request in requests:
+            with self.subTest(**request):
+                response = self.client.get(self.url, **request)
+
+                self.assertEqual((response.status_code, response["ETag"]), (200, f'"{self.version.tag}"'))
+        # a page, which is never written back
+        page = self.client.get(self.url, headers={"Accept": "text/html"})
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("ETag", page.headers)
+
+    def test_collections_configured_with_unusable_ids_or_etags_are_refused(self):
+        # the header, str() of a date, would differ from the property: "2026-12-09 06:56:00+00:00", 2026-12-09T06:56:00Z
+        class TaggedByDate(AnonReadOnlyCollection):
+            etag_field = "time"
+
+        # a null would be served as "None", which no If-Match could match
+        class TaggedByANullableField(AnonReadOnlyCollection):
+            etag_field = "name"
+
+        class RequiringIfMatch(AnonReadOnlyCollection):
+            if_match_required = True
+
+        class IdentifiedByNoField(AnonReadOnlyCollection):
+            id_field = "not_a_field"
+
+        for collection, model in (
+            (TaggedByDate, LayerWithDate),
+            (TaggedByANullableField, Versioned),
+            (RequiringIfMatch, LayerWithDate),
+        ):
+            with self.subTest(collection=collection.__name__), self.assertRaises(ImproperlyConfigured):
+                collection(model)
+        with self.assertRaises(FieldDoesNotExist):
+            IdentifiedByNoField(Versioned)
+
+    def test_writes_are_answered_with_the_etag_of_the_row_saved(self):
+        created = self.client.post(
+            f"{collections_url}/tests.versioned/items",
+            versioned_feature(name="new"),
+            headers=headers,
+            content_type="application/json",
+        )
+        self.assertEqual((created.status_code, created["ETag"]), (201, f'"{Versioned.objects.get(name="new").tag}"'))
+        for method in ("put", "patch"):
+            with self.subTest(method=method):
+                read = self.client.get(self.url)["ETag"]
+
+                response = self.write(method, self.url, read)
+
+                version = Versioned.objects.get(feature=self.version.feature, current=True)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response["ETag"], f'"{version.tag}"')
+                self.assertNotEqual(response["ETag"], read)
+                self.assertEqual(response.json()["properties"]["tag"], str(version.tag))
+
+    def test_the_etag_is_a_read_only_property_of_every_feature(self):
+        Versioned.objects.create(name="other")
+
+        features = self.client.get(f"{collections_url}/tests.versioned/items").json()["features"]
+        tag = self.client.get(f"{collections_url}/tests.versioned/schema").json()["properties"]["tag"]
+        written = self.write("patch", self.url, tag=str(uuid.uuid4()))
+
+        tags = Versioned.objects.filter(current=True).values_list("tag", flat=True)
+        self.assertCountEqual([feature["properties"]["tag"] for feature in features], [str(tag) for tag in tags])
+        self.assertEqual((tag["x-ogc-role"], tag["readOnly"]), ("etag", True))
+        self.assertEqual(written.status_code, 422)
+
+    def test_if_match(self):
+        cases = (
+            ('"{}"', 200),
+            ('"stale", "{}"', 200),
+            ("*", 200),
+            (None, 200),
+            ('"stale"', 412),
+            ('W/"{}"', 412),
+            # an ordinary tag, not the bare wildcard
+            ('"*"', 412),
+            # not an entity tag, which is quoted
+            ("{}", 412),
+        )
+        for method in ("put", "patch", "delete"):
+            for if_match, status in cases:
+                with self.subTest(method=method, if_match=if_match):
+                    version = Versioned.objects.create(name="v1")
+                    url = f"{collections_url}/tests.versioned/items/{version.feature}"
+
+                    response = self.write(method, url, if_match and if_match.format(version.tag))
+
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(Versioned.objects.filter(pk=version.pk, current=True).exists(), status == 412)
+
+    def test_if_match_can_be_required(self):
+        with patch.object(oapif.collections["tests.versioned"], "if_match_required", True):
+            for method in ("put", "patch", "delete"):
+                with self.subTest(method=method):
+                    version = Versioned.objects.create(name="v1")
+                    url = f"{collections_url}/tests.versioned/items/{version.feature}"
+
+                    absent = self.write(method, url)
+                    present = self.write(method, url, f'"{version.tag}"')
+
+                    self.assertEqual((absent.status_code, present.status_code), (428, 200))
+
+    def test_if_match_is_evaluated_after_the_lookup_and_before_the_content(self):
+        # RFC 9110 answers what a request would get without its preconditions, a 404 or a 403, before a 412
+        missing = self.write("patch", f"{collections_url}/tests.versioned/items/{uuid.uuid4()}", '"stale"')
+        invalid = self.write("patch", self.url, '"stale"', not_a_field=1)
+        with patch.object(oapif.collections["tests.versioned"], "if_match_required", True):
+            missing_required = self.write("patch", f"{collections_url}/tests.versioned/items/{uuid.uuid4()}")
+        self.client.force_login(user=self.demo_viewer)
+        refused = self.write("patch", self.url, '"stale"')
+
+        self.assertEqual((missing.status_code, missing_required.status_code), (404, 404))
+        self.assertEqual((invalid.status_code, refused.status_code), (412, 403))
+
+    def test_if_match_is_evaluated_by_the_collection(self):
+        collection = oapif.collections["tests.versioned"]
+        calls = []
+
+        def check_if_match(request, obj, etags):
+            calls.append((obj.pk, etags))
+            raise HttpError(409, "Refused by the collection")
+
+        with patch.object(collection, "check_if_match", check_if_match):
+            refused = self.write("delete", self.url, '"a", W/"b" ,"c", "*"')
+            anything = self.write("delete", self.url, "*")
+            absent = self.write("patch", self.url)
+            with patch.object(collection, "etag_field", None):
+                untagged = self.write("patch", self.url, '"a"')
+
+        self.assertEqual((refused.status_code, anything.status_code), (409, 409))
+        self.assertEqual(calls, [(self.version.pk, ["a", 'W/"b"', "c", '"*"']), (self.version.pk, ["*"])])
+        self.assertEqual((absent.status_code, untagged.status_code), (200, 200))
+
+
+class TestConcurrentWrites(TransactionTestCase):
+    """Writes in threads of their own, each with its connection and its transaction, which a TestCase would share."""
+
+    def test_writes_with_the_same_etag_are_one_after_the_other(self):
+        # both read the tag before either saved, and both passed: the second overwrote the first unseen
+        call_command("populate_users")
+        editor = User.objects.get(username="demo_editor")
+        version = Versioned.objects.create(name="v1")
+        url = f"{collections_url}/tests.versioned/items/{version.feature}"
+        collection = oapif.collections["tests.versioned"]
+        save_model = collection.save_model
+        clients = [Client(), Client()]
+        for client in clients:
+            client.force_login(editor)
+        barrier = threading.Barrier(len(clients))
+        statuses = []
+
+        def slow_save(request, obj, change):
+            # long enough for the other write to come while this one has not saved
+            time.sleep(0.5)
+            save_model(request, obj, change)
+
+        def write(client):
+            try:
+                barrier.wait()
+                response = client.patch(
+                    url,
+                    versioned_feature(name="changed"),
+                    headers=headers | {"If-Match": f'"{version.tag}"'},
+                    content_type="application/json",
+                )
+                statuses.append(response.status_code)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=write, args=(client,)) for client in clients]
+        with patch.object(collection, "save_model", slow_save):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertCountEqual(statuses, [200, 412])
+        self.assertEqual(Versioned.objects.filter(feature=version.feature, current=True).count(), 1)

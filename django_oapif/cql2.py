@@ -113,6 +113,8 @@ def like_regex(pattern: str) -> str:
 class Property:
     name: str
     field: Field
+    # the lookup of the property, its name unless it is served from another field
+    path: str
 
 
 @dataclass(frozen=True)
@@ -138,11 +140,16 @@ def describe(operand) -> str:
 
 
 class Translator:
-    """Translates a parsed filter to Django lookups, on the given fields, its geometries being in the given SRID."""
+    """
+    Translates a parsed filter to Django lookups, on the given fields, its geometries being in the given SRID, and the
+    properties served from another field, such as a foreign key from the id_field of the row it references, compared
+    with the lookups given for them.
+    """
 
-    def __init__(self, fields: dict[str, Field], srid: int) -> None:
+    def __init__(self, fields: dict[str, Field], srid: int, lookups: dict[str, str]) -> None:
         self.fields = fields
         self.srid = srid
+        self.lookups = lookups
 
     def condition(self, node, negated: bool = False) -> Q:
         """
@@ -156,12 +163,12 @@ class Translator:
             return lhs | rhs if isinstance(node, ast.Or) != negated else lhs & rhs
         if isinstance(node, ast.IsNull):
             prop = self.property(self.operand(node.lhs))
-            return Q(**{f"{prop.name}__isnull": node.not_ == negated})
+            return Q(**{f"{prop.path}__isnull": node.not_ == negated})
         q, properties = self.predicate(node)
         if negated == (getattr(node, "not_", False) or isinstance(node, ast.NotEqual)):
             return q
         # the negation of Django matches the null values, so they are left out
-        not_null = [Q(**{f"{prop.name}__isnull": False}) for prop in properties if prop.field.null]
+        not_null = [Q(**{f"{prop.path}__isnull": False}) for prop in properties if prop.field.null]
         return reduce(and_, not_null, ~q)
 
     def predicate(self, node) -> tuple[Q, list[Property]]:
@@ -171,7 +178,7 @@ class Translator:
         if isinstance(node, ast.Between):
             prop = self.scalar_property(self.operand(node.lhs))
             low, high = self.literal(self.operand(node.low)), self.literal(self.operand(node.high))
-            return Q(**{f"{prop.name}__range": (low, high)}), [prop]
+            return Q(**{f"{prop.path}__range": (low, high)}), [prop]
         if isinstance(node, ast.Like):
             return self.like(self.operand(node.lhs), self.operand(node.pattern))
         if isinstance(node, ast.In):
@@ -187,29 +194,29 @@ class Translator:
             if lookup != "exact" or not isinstance(rhs, CaseInsensitive):
                 raise FilterError("CASEI can only be compared with = or <> to another CASEI")
             prop = self.scalar_property(lhs.value)
-            return Q(**{f"{prop.name}__iexact": self.string(rhs.value)}), [prop]
+            return Q(**{f"{prop.path}__iexact": self.string(rhs.value)}), [prop]
         prop = self.scalar_property(lhs)
         if isinstance(rhs, Property):
             other = self.scalar_property(rhs)
             # the database would only refuse to compare other types once the query runs
             if prop.field.get_internal_type() != other.field.get_internal_type():
                 raise FilterError(f"'{prop.name}' and '{other.name}' are not of the same type")
-            return Q(**{f"{prop.name}__{lookup}": F(other.name)}), [prop, other]
-        return Q(**{f"{prop.name}__{lookup}": self.literal(rhs)}), [prop]
+            return Q(**{f"{prop.path}__{lookup}": F(other.path)}), [prop, other]
+        return Q(**{f"{prop.path}__{lookup}": self.literal(rhs)}), [prop]
 
     def like(self, lhs, pattern) -> tuple[Q, list[Property]]:
         nocase = isinstance(lhs, CaseInsensitive) or isinstance(pattern, CaseInsensitive)
         prop = self.scalar_property(lhs.value if isinstance(lhs, CaseInsensitive) else lhs)
         pattern = self.string(pattern.value if isinstance(pattern, CaseInsensitive) else pattern)
-        return Q(**{f"{prop.name}__{'iregex' if nocase else 'regex'}": like_regex(pattern)}), [prop]
+        return Q(**{f"{prop.path}__{'iregex' if nocase else 'regex'}": like_regex(pattern)}), [prop]
 
     def in_(self, lhs, items: list) -> tuple[Q, list[Property]]:
         if isinstance(lhs, CaseInsensitive):
             prop = self.scalar_property(lhs.value)
             strings = [self.string(item.value if isinstance(item, CaseInsensitive) else item) for item in items]
-            return reduce(or_, (Q(**{f"{prop.name}__iexact": string}) for string in strings)), [prop]
+            return reduce(or_, (Q(**{f"{prop.path}__iexact": string}) for string in strings)), [prop]
         prop = self.scalar_property(lhs)
-        return Q(**{f"{prop.name}__in": [self.literal(item) for item in items]}), [prop]
+        return Q(**{f"{prop.path}__in": [self.literal(item) for item in items]}), [prop]
 
     def spatial(self, lookup: str, lhs, rhs) -> tuple[Q, list[Property]]:
         if not isinstance(lhs, Property):
@@ -218,13 +225,13 @@ class Translator:
             raise FilterError(f"'{lhs.name}' is not a geometry, which spatial functions take")
         if not isinstance(rhs, GEOSGeometry):
             raise FilterError("Spatial functions compare the geometry of the features with a geometry literal")
-        return Q(**{f"{lhs.name}__{lookup}": reprojected(rhs, field.srid)}), [lhs]
+        return Q(**{f"{lhs.path}__{lookup}": reprojected(rhs, field.srid)}), [lhs]
 
     def operand(self, node):
         if isinstance(node, ast.Attribute):
             if (field := self.fields.get(node.name)) is None:
                 raise FilterError(f"'{node.name}' is not a queryable")
-            return Property(node.name, field)
+            return Property(node.name, field, self.lookups.get(node.name, node.name))
         if isinstance(node, ast.Function):
             return self.function(node)
         if isinstance(node, values.Geometry):
@@ -287,9 +294,12 @@ class Translator:
         return operand
 
 
-def to_q(text: str, fields: dict[str, Field], srid: int) -> Q:
-    """The lookups of a CQL2 text filter, on the given fields, its geometries being in the given SRID."""
+def to_q(text: str, fields: dict[str, Field], srid: int, lookups: dict[str, str] | None = None) -> Q:
+    """
+    The lookups of a CQL2 text filter, on the given fields, its geometries being in the given SRID, and the properties
+    of `lookups` compared with the lookup given for each.
+    """
     try:
-        return Translator(fields, srid).condition(parse(text))
+        return Translator(fields, srid, lookups or {}).condition(parse(text))
     except RecursionError as e:
         raise FilterError("The filter is nested too deeply") from e

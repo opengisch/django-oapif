@@ -64,6 +64,14 @@ queryset of `formfield_for_foreignkey()` does in the Django admin. Either way, t
 A key with the role is the id of a feature, which the collections it references resolve with
 [`resolve_item_id()`](../usage/collections.md#hooks), as they do the id of a URL.
 
+A key to a model whose collections serve their features by an
+[`id_field`](../usage/collections.md#feature-ids-and-entity-tags) is served as that field of the row it references,
+read with the features in a single query, and its schema has the type of that field. Writes take that value, which the
+collections it references resolve and look up by their `id_field`, and [filters](../usage/filtering.md) compare the key
+with it. The collections of a model must then agree on their `id_field`. When none of them is served to the user,
+[`get_related_queryset()`](../usage/collections.md#hooks) has to keep a single row of each id, as `get_queryset()` does,
+such as the current versions: the key would take any of them otherwise.
+
 The reverse relations, the children of a parent here, are not served.
 
 ## Schema
