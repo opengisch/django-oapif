@@ -373,6 +373,25 @@ class TestBasicAuth(TestCase):
         replaced.refresh_from_db()
         self.assertEqual(replaced.field_str_0, "v1")
 
+    def test_a_malformed_item_id_is_not_found(self):
+        # a value its field cannot take failed the lookup with a server error
+        self.client.force_login(user=self.demo_editor)
+        for collection_id, item_id in (
+            ("tests.point_2056_10fields", "not-a-uuid"),
+            ("tests.layerwithordering", "abc"),
+            ("tests.versioned", "not-a-uuid"),
+        ):
+            url = f"{collections_url}/{collection_id}/items/{item_id}"
+            for method in ("get", "options", "patch", "delete"):
+                with self.subTest(collection=collection_id, method=method):
+                    if method == "patch":
+                        feature = {"type": "Feature", "properties": {}}
+                        response = self.client.patch(url, feature, headers=headers, content_type="application/json")
+                    else:
+                        response = getattr(self.client, method)(url)
+
+                    self.assertEqual(response.status_code, 404)
+
     def test_a_foreign_key_is_resolved_by_the_collections_it_references(self):
         # the id of a replaced row, which a client read, references the row replacing it
         self.client.force_login(user=self.demo_editor)

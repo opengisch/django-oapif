@@ -11,7 +11,7 @@ from django.core.exceptions import FieldError, ValidationError as DjangoValidati
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.models import ForeignKey, Model, QuerySet
-from django.http import HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.cache import patch_vary_headers
 from django.utils.http import parse_etags
@@ -326,12 +326,24 @@ def add_references(
             schema["properties"][name]["x-ogc-collectionId"] = ids[0] if len(ids) == 1 else ids
 
 
+def item_or_404(collection: OapifCollection, query: QuerySet, item_id: str):
+    """
+    The row of an item id, already resolved, among those of a query: by its id_field, or its primary key. An id that
+    the field cannot take, such as not-a-uuid for a UUID, is no item either, rather than a server error.
+    """
+    try:
+        query = query.filter(**{collection.id_field or "pk": item_id})
+    except (DjangoValidationError, ValueError):
+        raise Http404 from None
+    return get_object_or_404(query)
+
+
 def get_item_or_404(collection: OapifCollection, request: HttpRequest, item_id: str):
     """Fetch an item to act on, leaving the geometry in the database: GEOS cannot deserialize curves."""
     query = collection.get_queryset(request)
     if geom_field := collection.geometry_field:
         query = query.defer(geom_field)
-    return get_object_or_404(query, **{collection.id_field or "pk": collection.resolve_item_id(request, item_id)})
+    return item_or_404(collection, query, collection.resolve_item_id(request, item_id))
 
 
 def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, item: Model) -> None:
@@ -761,7 +773,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         query = collection.query(request, crs)
         if asks_geojson and linearize:
             query = collection.linearize(query, crs)
-        item = get_object_or_404(query, **{collection.id_field or "pk": item_id})
+        item = item_or_404(collection, query, item_id)
         if not collection.has_view_permission(request, item):
             raise AuthorizationError()
         if arrow:
