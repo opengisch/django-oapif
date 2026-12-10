@@ -4182,6 +4182,30 @@ class TestEtags(TestCase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(Versioned.objects.filter(pk=version.pk, current=True).exists(), status == 412)
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_if_match_takes_a_tag_with_a_comma(self):
+        # which RFC 9110 allows in a quoted tag: split there, as Django parses the header, it matched none
+        class Drafted(models.Model):
+            class Meta:
+                app_label = "tests"
+
+            version = models.CharField(max_length=20)
+
+        class DraftedCollection(AllowAnyCollection):
+            etag_field = "version"
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Drafted)
+        collection = DraftedCollection(Drafted)
+        row = Drafted.objects.create(version="v1,draft")
+        url = f"{collections_url}/{collection.id}/items/{row.pk}"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            tag = self.client.get(url)["ETag"]
+            deleted = self.write("delete", url, f'"stale", {tag}')
+
+        self.assertEqual((tag, deleted.status_code), ('"v1,draft"', 200))
+
     def test_if_match_can_be_required(self):
         with patch.object(oapif.collections["tests.versioned"], "if_match_required", True):
             for method in ("put", "patch", "delete"):

@@ -1,4 +1,5 @@
 import json
+import re
 from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from typing import Any, Literal
@@ -14,7 +15,6 @@ from django.db.models import ForeignKey, Model, QuerySet
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.cache import patch_vary_headers
-from django.utils.http import parse_etags
 from ninja import Header, Query, Router, Schema
 from ninja.errors import AuthorizationError, HttpError, ValidationError
 from pydantic import TypeAdapter, ValidationError as PydanticValidationError
@@ -45,6 +45,8 @@ ARROW_STREAM_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
 GEOJSON_MEDIA_TYPE = "application/geo+json"
 JSON_MEDIA_TYPE = "application/json"
 SCHEMA_MEDIA_TYPE = "application/schema+json"
+# an entity tag of If-Match, weak or strong, quoted: the quotes keep the commas it may have from separating tags
+ENTITY_TAG = re.compile(r'(?:W/)?"[^"]*"')
 # the profile of Part 5 the schemas give the choices of the fields in
 CODELIST_INLINE_PROFILE = "http://www.opengis.net/def/profile/OGC/0/codelist-inline"
 
@@ -342,6 +344,14 @@ def get_item_or_404(collection: OapifCollection, request: HttpRequest, item_id: 
     return item_or_404(collection, query, collection.resolve_item_id(request, item_id))
 
 
+def parse_if_match(header: str) -> list[str]:
+    """
+    The entity tags of an If-Match header, quoted as they are sent, or `["*"]` for the bare wildcard: as Django's
+    parse_etags() gives them, but for a tag with a comma, which RFC 9110 allows and parse_etags() splits.
+    """
+    return ["*"] if header.strip() == "*" else ENTITY_TAG.findall(header)
+
+
 def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, item: Model) -> None:
     """
     Evaluate the If-Match of a write of an item, once the item is found and the write allowed, as RFC 9110 answers a
@@ -355,12 +365,12 @@ def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, i
     if not collection.etag_field:
         # a feature without an entity tag matches none, but the bare * (RFC 9110 13.1.1): a client sending a tag it was
         # not given would overwrite a change it did not read
-        if parse_etags(header) != ["*"]:
+        if parse_if_match(header) != ["*"]:
             raise HttpError(412, "The features of this collection have no entity tag, which If-Match could match")
         return
-    # parsed by Django, which keeps the quotes: unquoted for the strong tags only, a weak one never matching them, but
-    # "*", an ordinary tag, which is not the bare wildcard * that RFC 9110 has
-    etags = [tag[1:-1] if tag.startswith('"') and tag != '"*"' else tag for tag in parse_etags(header)]
+    # unquoted for the strong tags only, a weak one never matching them, but "*", an ordinary tag, which is not the bare
+    # wildcard * that RFC 9110 has
+    etags = [tag[1:-1] if tag.startswith('"') and tag != '"*"' else tag for tag in parse_if_match(header)]
     collection.check_if_match(request, item, etags)
 
 

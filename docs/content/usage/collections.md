@@ -128,10 +128,12 @@ class ParcelCollection(OapifCollection):
 - The value of `etag_field` is the entity tag of a feature: in the `ETag` header of a `GET` of the feature, but for its
   HTML page, and of the response to a `POST`, `PUT` or `PATCH`, strong and quoted, and among the properties of every
   feature, those of `/items` too. It is a char, text, UUID or integer field, which the header and the property write
-  alike, that cannot be null, and whose values have no `"`, which a header cannot quote. It is read-only, and the
-  schema gives it the `etag` role, which is no role of [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a
-  proposal, for a client to find it. Leaving it out of the properties, with `fields` or `exclude`, leaves the clients
-  that read the tags in `/items`, such as QGIS, without them: with `if_match_required`, their writes are refused.
+  alike, that cannot be null, and whose values are of the characters of an entity tag, printable ASCII but `"`: a header
+  cannot quote a `"`, nor carry a line break, and sends other characters encoded, which no `If-Match` gives back. Nor
+  does a value `*` match its own tag, `"*"`, kept apart from the wildcard. It is read-only, and the schema gives it the
+  `etag` role, which is no role of [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a proposal, for a client
+  to find it. Leaving it out of the properties, with `fields` or `exclude`, leaves the clients that read the tags in
+  `/items`, such as QGIS, without them: with `if_match_required`, their writes are refused.
 - A `PUT`, `PATCH` or `DELETE` with an `If-Match` header is refused with a `412 Precondition Failed` when none of its
   entity tags is the one of the feature, nor the bare `*`: the feature has changed since the client read it. A weak
   tag, `W/"…"`, never matches, nor does `"*"`, an ordinary tag. A collection without `etag_field`, whose features have
