@@ -381,10 +381,11 @@ def with_etag(collection: OapifCollection, response: HttpResponse, item: Model |
 
 def served_key(collection: OapifCollection, item: Model, field: ForeignKey) -> Any:
     """The value a foreign key of an item is served as: the id_field of the row it references, or its own."""
-    if (id_field := collection.reference_id_fields().get(field.name)) is None:
-        return getattr(item, field.attname)
-    related = getattr(item, field.name)
-    return None if related is None else getattr(related, id_field.name)
+    key = getattr(item, field.attname)
+    if key is None or (id_field := collection.reference_id_fields().get(field.name)) is None:
+        return key
+    # read rather than fetched as a row, which raises when it is gone: null, as query() serves it
+    return field.related_model._base_manager.filter(pk=key).values_list(id_field.name, flat=True).first()
 
 
 def primary_keys(collection: OapifCollection) -> set[str]:

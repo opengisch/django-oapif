@@ -66,7 +66,8 @@ A key with the role is the id of a feature, which the collections it references 
 
 A key to a model whose collections serve their features by an
 [`id_field`](../usage/collections.md#feature-ids-and-entity-tags) is served as that field of the row it references,
-read with the features in a single query, and its schema has the type of that field. Writes take that value, which the
+read with the features in a single query, and its schema has the type of that field. A key to a row that is gone, which
+the database does not check with `db_constraint=False`, is served null. Writes take that value, which the
 collections it references resolve and look up by their `id_field`, and [filters](../usage/filtering.md) compare the key
 with it. The collections of a model must then agree on their `id_field`. When none of them is served to the user,
 [`get_related_queryset()`](../usage/collections.md#hooks) has to keep a single row of each id, as `get_queryset()` does,

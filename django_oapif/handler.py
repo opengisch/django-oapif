@@ -28,7 +28,6 @@ from django.db.models import (
     DateTimeField,
     DurationField,
     EmailField,
-    F,
     Field as ModelField,
     FileField,
     ForeignKey,
@@ -39,7 +38,9 @@ from django.db.models import (
     ManyToManyRel,
     ManyToOneRel,
     Model,
+    OuterRef,
     QuerySet,
+    Subquery,
     TextField,
     TimeField,
     URLField,
@@ -403,9 +404,13 @@ class OapifCollection[M: Model]:
         qs = self.get_queryset(request)
         fields = self.get_fields(request)
         qs = qs.only("pk", *(name for name in (self.id_field, self.etag_field) if name), *fields)
-        # the id_field of the rows the foreign keys reference, which they are served as: joined, not read row by row
+        # the id_field of the rows the foreign keys reference, which they are served as: in the query, not row by row,
+        # and in a subquery rather than a join, which would leave out a row whose key the database does not check, as
+        # legacy schemas have, once the row it references is gone, rather than serve it null
         references = {
-            f"_oapif_{name}": F(f"{name}__{id_field.name}")
+            f"_oapif_{name}": Subquery(
+                self.opts.get_field(name).related_model._base_manager.filter(pk=OuterRef(name)).values(id_field.name)
+            )
             for name, id_field in self.reference_id_fields().items()
             if name in fields
         }
@@ -731,12 +736,14 @@ class OapifCollection[M: Model]:
             self.opts.get_field(name), optional=optional_fields == "__all__" or name in optional_fields
         )
         python_type = TYPES.get(id_field.get_internal_type(), str)
-        # ninja makes a key that can be null, or is optional, default to None
-        if info.default is None:
+        serving = extra != "forbid"
+        # ninja makes a key that can be null, or is optional, default to None; any key is served null once the row it
+        # references is gone, which a key the database does not check outlives
+        if info.default is None or serving:
             python_type = python_type | None
         # read from the annotation of query() by the schemas that serve the features, those that ignore extra
         # properties, and by its name only in writes, which would take the annotation for the property otherwise
-        alias = None if extra == "forbid" else f"_oapif_{name}"
+        alias = f"_oapif_{name}" if serving else None
         field = Field(info.default, title=info.title, description=info.description, validation_alias=alias)
         return python_type, field
 

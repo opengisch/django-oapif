@@ -3835,6 +3835,39 @@ class TestFeatureIds(TestCase):
         self.assertEqual((kept.status_code, kept_reference), (200, self.replaced))
         self.assertEqual((moved.status_code, item.versioned), (200, self.other))
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_reference_to_a_row_gone_is_served_as_null(self):
+        # a key the database does not check, as legacy schemas have: its row was left out of the features, by the join
+        # of the version it references, and a write of the key failed
+        class UncheckedReference(models.Model):
+            class Meta:
+                app_label = "tests"
+
+            versioned = models.ForeignKey(Versioned, on_delete=models.DO_NOTHING, db_constraint=False, related_name="+")
+
+        with connection.schema_editor() as editor:
+            editor.create_model(UncheckedReference)
+        collection = AllowAnyCollection(UncheckedReference)
+        collection.collections = oapif.collections
+        gone = Versioned.objects.create(name="gone")
+        row = UncheckedReference.objects.create(versioned=gone)
+        gone.delete()
+        url = f"{collections_url}/{collection.id}/items"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            features = self.client.get(url).json()["features"]
+            read = self.client.get(f"{url}/{row.pk}")
+            written = self.client.put(
+                f"{url}/{row.pk}",
+                versioned_feature(versioned=str(self.feature)),
+                headers=headers,
+                content_type="application/json",
+            )
+
+        self.assertEqual([feature["properties"]["versioned"] for feature in features], [None])
+        self.assertEqual((read.status_code, read.json()["properties"]["versioned"]), (200, None))
+        self.assertEqual((written.status_code, written.json()["properties"]["versioned"]), (200, str(self.feature)))
+
     def test_collections_of_a_model_agree_on_its_id_field(self):
         class ByName(AnonReadOnlyCollection):
             id = "tests.versioned_by_name"
