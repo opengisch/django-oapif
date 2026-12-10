@@ -1,4 +1,6 @@
 import json
+import re
+from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from typing import Any, Literal
 from urllib.parse import quote
@@ -8,8 +10,9 @@ from django.contrib.gis.geos import GEOSException, GEOSGeometry
 from django.contrib.gis.geos.libgeos import geos_version_tuple
 from django.core.exceptions import FieldError, ValidationError as DjangoValidationError
 from django.core.serializers.json import DjangoJSONEncoder
+from django.db import router as db_router, transaction
 from django.db.models import ForeignKey, Model, QuerySet
-from django.http import HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.cache import patch_vary_headers
 from ninja import Header, Query, Router, Schema
@@ -42,6 +45,8 @@ ARROW_STREAM_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
 GEOJSON_MEDIA_TYPE = "application/geo+json"
 JSON_MEDIA_TYPE = "application/json"
 SCHEMA_MEDIA_TYPE = "application/schema+json"
+# an entity tag of If-Match, weak or strong, quoted: the quotes keep the commas it may have from separating tags
+ENTITY_TAG = re.compile(r'(?:W/)?"[^"]*"')
 # the profile of Part 5 the schemas give the choices of the fields in
 CODELIST_INLINE_PROFILE = "http://www.opengis.net/def/profile/OGC/0/codelist-inline"
 
@@ -265,8 +270,10 @@ def filter_or_raise(
     the lookups.
     """
     fields = collection.queryable_fields(request, query)
+    # a foreign key served as the id_field of the row it references is compared with that field
+    references = {name: id_field for name, id_field in collection.reference_id_fields().items() if name in fields}
     try:
-        return query.filter(cql2.to_q(filter_expr, fields, filter_crs.srid))
+        return query.filter(cql2.to_q(filter_expr, fields, filter_crs.srid, references))
     except DjangoValidationError as e:
         raise HttpError(400, f"Invalid filter: {' '.join(e.messages)}")
     except (cql2.FilterError, FieldError, ValueError, TypeError) as e:
@@ -317,12 +324,85 @@ def add_references(
             schema["properties"][name]["x-ogc-collectionId"] = ids[0] if len(ids) == 1 else ids
 
 
+def item_or_404(collection: OapifCollection, query: QuerySet, item_id: str):
+    """
+    The row of an item id, already resolved, among those of a query: by its id_field, or its primary key. An id that
+    the field cannot take, such as not-a-uuid for a UUID, is no item either, rather than a server error.
+    """
+    try:
+        query = query.filter(**{collection.id_field or "pk": item_id})
+    except (DjangoValidationError, ValueError):
+        raise Http404 from None
+    return get_object_or_404(query)
+
+
 def get_item_or_404(collection: OapifCollection, request: HttpRequest, item_id: str):
     """Fetch an item to act on, leaving the geometry in the database: GEOS cannot deserialize curves."""
     query = collection.get_queryset(request)
     if geom_field := collection.geometry_field:
         query = query.defer(geom_field)
-    return get_object_or_404(query, pk=collection.resolve_item_id(request, item_id))
+    return item_or_404(collection, query, collection.resolve_item_id(request, item_id))
+
+
+def parse_if_match(header: str) -> list[str]:
+    """
+    The entity tags of an If-Match header, quoted as they are sent, or `["*"]` for the bare wildcard: as Django's
+    parse_etags() gives them, but for a tag with a comma, which RFC 9110 allows and parse_etags() splits.
+    """
+    return ["*"] if header.strip() == "*" else ENTITY_TAG.findall(header)
+
+
+def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, item: Model) -> None:
+    """
+    Evaluate the If-Match of a write of an item, once the item is found and the write allowed, as RFC 9110 answers a
+    404 or a 403 before a 412, and before the content is read. A collection may require it, so that no write
+    overwrites a change its client did not read.
+    """
+    if (header := request.headers.get("If-Match")) is None:
+        if collection.if_match_required:
+            raise HttpError(428, "This collection requires If-Match, with the entity tag of the feature as read")
+        return
+    if not collection.etag_field:
+        # a feature without an entity tag matches none, but the bare * (RFC 9110 13.1.1): a client sending a tag it was
+        # not given would overwrite a change it did not read
+        if parse_if_match(header) != ["*"]:
+            raise HttpError(412, "The features of this collection have no entity tag, which If-Match could match")
+        return
+    # unquoted, a weak one as a strong one: compression weakens the tag of a response, which is that of the version of
+    # the feature rather than of the bytes of one of its encodings; but "*", an ordinary tag, which is not the bare
+    # wildcard * that RFC 9110 has
+    etags = []
+    for tag in parse_if_match(header):
+        tag = tag.removeprefix("W/")
+        etags.append(tag if tag in ("*", '"*"') else tag[1:-1])
+    collection.check_if_match(request, item, etags)
+
+
+def write_transaction(collection: OapifCollection) -> AbstractContextManager:
+    """
+    The transaction of a write of an item, from its lookup to its save, when the collection has entity tags: the one
+    check_if_match() compares, and locks the row of, has to stay that of the row the write replaces. On the database
+    the model is written to, which a router may choose, and the lock takes.
+    """
+    return (
+        transaction.atomic(using=db_router.db_for_write(collection.model)) if collection.etag_field else nullcontext()
+    )
+
+
+def with_etag(collection: OapifCollection, response: HttpResponse, item: Model | None) -> HttpResponse:
+    """A response about an item, with its entity tag when the collection has some: strong, and quoted."""
+    if collection.etag_field and item is not None:
+        response["ETag"] = f'"{getattr(item, collection.etag_field)}"'
+    return response
+
+
+def served_key(collection: OapifCollection, item: Model, field: ForeignKey) -> Any:
+    """The value a foreign key of an item is served as: the id_field of the row it references, or its own."""
+    key = getattr(item, field.attname)
+    if key is None or (id_field := collection.reference_id_fields().get(field.name)) is None:
+        return key
+    # read rather than fetched as a row, which raises when it is gone: null, as query() serves it
+    return field.related_model._base_manager.filter(pk=key).values_list(id_field.name, flat=True).first()
 
 
 def primary_keys(collection: OapifCollection) -> set[str]:
@@ -387,23 +467,24 @@ def get_related_object_or_raise(
     collections: dict[str, OapifCollection],
 ):
     """
-    The row a foreign key of the collection references, by the value of the field it references, which the key is
-    served as. A reference has to be to a feature that its collections serve the user: any row would let them link to
-    one hidden from them, such as someone else's, and tell which exist. It is the id of that feature, which its
-    collection resolves as it does the id of a URL. Another key takes a row the collection gives it, any row of its
-    model unless `get_related_queryset` keeps fewer. Either way, the row has to meet the `limit_choices_to` of the
-    key, which the Django admin applies on top of its queryset too.
+    The row a foreign key of the collection references, by the value it is served as: the id_field of the collections
+    of its model, or else the field it references. A reference has to be to a feature that its collections serve the
+    user: any row would let them link to one hidden from them, such as someone else's, and tell which exist. It is the
+    id of that feature, which its collection resolves as it does the id of a URL. Another key takes a row the
+    collection gives it, any row of its model unless `get_related_queryset` keeps fewer. Either way, the row has to
+    meet the `limit_choices_to` of the key, which the Django admin applies on top of its queryset too.
     """
     limit = field.get_limit_choices_to()
+    id_field = collection.reference_id_fields().get(field.name)
     others = referenced_collections(request, field, collections)
     for other in others:
         rows = other.get_queryset(request).complex_filter(limit)
-        row = rows.filter(pk=other.resolve_item_id(request, str(value))).first()
+        row = rows.filter(**{id_field.name if id_field else "pk": other.resolve_item_id(request, str(value))}).first()
         if row is not None:
             return row
     if not others:
         rows = collection.get_related_queryset(request, field).complex_filter(limit)
-        row = rows.filter(**{field.target_field.name: value}).first()
+        row = rows.filter(**{(id_field or field.target_field).name: value}).first()
         if row is not None:
             return row
     raise ValidationError([
@@ -636,9 +717,9 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         if html:
             geojson = json.loads(feature_collection.model_dump_json())
             properties = list(geojson["features"][0]["properties"]) if geojson["features"] else []
-            # the primary key is the id of the features already
-            pk = collection.opts.pk.name
-            columns = [name for name in properties if name != pk]
+            # the id of the features already: id_field, or the primary key
+            id_name = collection.id_field or collection.opts.pk.name
+            columns = [name for name in properties if name != id_name]
             features = [
                 {
                     "href": request.build_absolute_uri(f"items/{quote(feature['id'], safe='')}"),
@@ -649,7 +730,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             ]
             context = {
                 "collection": collection,
-                "id_column": pk if pk in properties else "id",
+                "id_column": id_name if id_name in properties else "id",
                 "columns": columns,
                 "features": features,
                 "first": offset + 1,
@@ -710,12 +791,12 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         query = collection.query(request, crs)
         if asks_geojson and linearize:
             query = collection.linearize(query, crs)
-        item = get_object_or_404(query, pk=item_id)
+        item = item_or_404(collection, query, item_id)
         if not collection.has_view_permission(request, item):
             raise AuthorizationError()
         if arrow:
-            stream = collection.queryset_to_arrow_stream(request, query.filter(pk=item_id), crs)
-            return arrow_response(stream, crs)
+            stream = collection.queryset_to_arrow_stream(request, query.filter(pk=item.pk), crs)
+            return with_etag(collection, arrow_response(stream, crs), item)
         feature = collection.model_to_feature(request, item, crs=crs, profile=encoding)
         if html:
             geojson = json.loads(feature.model_dump_json())
@@ -729,7 +810,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         # a curve, of any column
         if asks_geojson and isinstance(feature, JsonFgDocument):
             return curves_not_acceptable(request)
-        return geojson_response(feature, crs)
+        return with_etag(collection, geojson_response(feature, crs), item)
 
     @router.post(
         "/{collection_id}/items",
@@ -760,7 +841,13 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             raise AuthorizationError()
         validate_new_key_or_raise(collection, item)
         collection.save_model(request, item, False)
-        location = request.build_absolute_uri(f"items/{item.pk}")
+        if collection.id_field:
+            # that of the row as saved, which save_model() may have made of another row, leaving its key on the item,
+            # or of none, such as a feature kept for review: the item keeps its own then
+            rows = collection.model._base_manager.filter(pk=item.pk)
+            if (saved := rows.values_list(collection.id_field, flat=True).first()) is not None:
+                setattr(item, collection.id_field, saved)
+        location = request.build_absolute_uri(f"items/{quote(collection._feature_id(item), safe='')}")
         item = collection.query(request, DEFAULT_CRS).filter(pk=item.pk).first()
         if item is None:
             # saved out of the rows the collection serves, such as out of the area of the user: Part 4 lets the
@@ -768,7 +855,9 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             response = HttpResponse(status=201)
         else:
             # in JSON-FG for a curve, which ninja would take for GeoJSON
-            response = geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS)
+            response = with_etag(
+                collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item
+            )
             response.status_code = 201
         response["Location"] = location
         return response
@@ -811,29 +900,31 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         collection = get_collection_by_id(collection_id, request)
         validate_crs_or_raise(collection, crs, "Content-Crs")
         take_jsonfg_members_or_raise(feature, crs)
-        item = get_item_or_404(collection, request, item_id)
-        if not collection.has_change_permission(request, item):
-            raise AuthorizationError()
-        feature = collection.validate_feature_input_or_raise(request, feature)
-        for field, value in feature.properties.model_dump().items():
-            if field in primary_keys(collection):
-                continue
-            if value is not None and field in collection.foreign_key_fields:
-                foreign_key = collection.opts.get_field(field)
-                # written back as it was read, a key is kept: its row may have left those the user is served since
-                if value == getattr(item, foreign_key.attname):
+        with write_transaction(collection):
+            item = get_item_or_404(collection, request, item_id)
+            if not collection.has_change_permission(request, item):
+                raise AuthorizationError()
+            check_if_match_or_raise(collection, request, item)
+            feature = collection.validate_feature_input_or_raise(request, feature)
+            for field, value in feature.properties.model_dump().items():
+                if field in primary_keys(collection):
                     continue
-                value = get_related_object_or_raise(request, collection, foreign_key, value, collections)
-            setattr(item, field, value)
-        if geom_field := collection.geometry_field:
-            setattr(item, geom_field, geometry_to_save(feature.geometry, crs))
-        collection.save_model(request, item, True)
+                if value is not None and field in collection.foreign_key_fields:
+                    foreign_key = collection.opts.get_field(field)
+                    # written back as it was read, a key is kept: its row may have left those the user is served since
+                    if value == served_key(collection, item, foreign_key):
+                        continue
+                    value = get_related_object_or_raise(request, collection, foreign_key, value, collections)
+                setattr(item, field, value)
+            if geom_field := collection.geometry_field:
+                setattr(item, geom_field, geometry_to_save(feature.geometry, crs))
+            collection.save_model(request, item, True)
         # by the key save_model leaves on the item, which may have saved the change on another row
         item = collection.query(request, DEFAULT_CRS).filter(pk=item.pk).first()
         if item is None:
             # the change took it out of the rows the collection serves
             return HttpResponse(status=204)
-        return geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS)
+        return with_etag(collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item)
 
     @router.patch(
         "/{collection_id}/items/{item_id}",
@@ -850,30 +941,33 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         collection = get_collection_by_id(collection_id, request)
         validate_crs_or_raise(collection, crs, "Content-Crs")
         take_jsonfg_members_or_raise(feature, crs)
-        item = get_item_or_404(collection, request, item_id)
-        if not collection.has_change_permission(request, item):
-            raise AuthorizationError()
-        feature = collection.validate_feature_patch_or_raise(request, feature)
-        if feature.properties is not None:
-            for field, value in feature.properties.model_dump(exclude_unset=True).items():
-                if field in primary_keys(collection):
-                    continue
-                if value is not None and field in collection.foreign_key_fields:
-                    foreign_key = collection.opts.get_field(field)
-                    # written back as it was read, a key is kept: its row may have left those the user is served since
-                    if value == getattr(item, foreign_key.attname):
+        with write_transaction(collection):
+            item = get_item_or_404(collection, request, item_id)
+            if not collection.has_change_permission(request, item):
+                raise AuthorizationError()
+            check_if_match_or_raise(collection, request, item)
+            feature = collection.validate_feature_patch_or_raise(request, feature)
+            if feature.properties is not None:
+                for field, value in feature.properties.model_dump(exclude_unset=True).items():
+                    if field in primary_keys(collection):
                         continue
-                    value = get_related_object_or_raise(request, collection, foreign_key, value, collections)
-                setattr(item, field, value)
-        if (geom_field := collection.geometry_field) and "geometry" in feature.model_fields_set:
-            setattr(item, geom_field, geometry_to_save(feature.geometry, crs))
-        collection.save_model(request, item, True)
+                    if value is not None and field in collection.foreign_key_fields:
+                        foreign_key = collection.opts.get_field(field)
+                        # written back as it was read, a key is kept: its row may have left those the user is
+                        # served since
+                        if value == served_key(collection, item, foreign_key):
+                            continue
+                        value = get_related_object_or_raise(request, collection, foreign_key, value, collections)
+                    setattr(item, field, value)
+            if (geom_field := collection.geometry_field) and "geometry" in feature.model_fields_set:
+                setattr(item, geom_field, geometry_to_save(feature.geometry, crs))
+            collection.save_model(request, item, True)
         # by the key save_model leaves on the item, which may have saved the change on another row
         item = collection.query(request, DEFAULT_CRS).filter(pk=item.pk).first()
         if item is None:
             # the change took it out of the rows the collection serves
             return HttpResponse(status=204)
-        return geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS)
+        return with_etag(collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item)
 
     @router.delete("/{collection_id}/items/{item_id}", operation_id="delete_collection_item")
     def delete_item(
@@ -882,9 +976,11 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         item_id: str,
     ):
         collection = get_collection_by_id(collection_id, request)
-        item = get_item_or_404(collection, request, item_id)
-        if not collection.has_delete_permission(request, item):
-            raise AuthorizationError()
-        collection.delete_model(request, item)
+        with write_transaction(collection):
+            item = get_item_or_404(collection, request, item_id)
+            if not collection.has_delete_permission(request, item):
+                raise AuthorizationError()
+            check_if_match_or_raise(collection, request, item)
+            collection.delete_model(request, item)
 
     return router

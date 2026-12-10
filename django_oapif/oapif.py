@@ -127,19 +127,22 @@ class OAPIF:
         """Register a model to expose as an OGC API Features collection."""
 
         for model in models if isinstance(models, Iterable) else [models]:
-            collection = oapif_class(model)
-            self.collections[collection.id] = collection
+            self._add(oapif_class(model))
 
     def register[T: OapifCollection](self, *models: type[Model]) -> Callable[[type[T]], type[T]]:
         """Register a model to expose as an OGC API Features collection."""
 
         def wrapper(oapif_class: type[T]) -> type[T]:
             for model in models:
-                collection = oapif_class(model)
-                self.collections[collection.id] = collection
+                self._add(oapif_class(model))
             return oapif_class
 
         return wrapper
+
+    def _add(self, collection: OapifCollection) -> None:
+        self.collections[collection.id] = collection
+        # for its foreign keys to be served as the id_field of the collections they reference
+        collection.collections = self.collections
 
     @property
     def urls(self) -> tuple[list[URLResolver | URLPattern], str, str]:

@@ -21,8 +21,10 @@ from django.core.validators import (
     MinValueValidator,
     RegexValidator,
 )
+from django.db import NotSupportedError, connections, router, transaction
 from django.db.models import (
     Case,
+    CharField,
     DateTimeField,
     DurationField,
     EmailField,
@@ -32,23 +34,33 @@ from django.db.models import (
     Func,
     GeneratedField,
     GenericIPAddressField,
+    IntegerField,
     ManyToManyRel,
     ManyToOneRel,
     Model,
+    OuterRef,
     QuerySet,
+    Subquery,
     TextField,
     TimeField,
     URLField,
+    UUIDField,
     Value,
     When,
 )
 from django.http import HttpRequest
 from django.utils.functional import lazystr
 from ninja import Field, ModelSchema, Schema
-from ninja.errors import ValidationError
+from ninja.errors import HttpError, ValidationError
 from ninja.orm.fields import TYPES, get_schema_field, title_if_lower
 from ninja.schema import NinjaGenerateJsonSchema
-from pydantic import ConfigDict, TypeAdapter, ValidationError as PydanticValidationError, field_serializer
+from pydantic import (
+    ConfigDict,
+    TypeAdapter,
+    ValidationError as PydanticValidationError,
+    create_model,
+    field_serializer,
+)
 from pydantic.config import ExtraValues
 
 from django_oapif import jsonfg
@@ -244,6 +256,14 @@ def without(fields: tuple[str, ...], *excluded: tuple[str, ...]) -> tuple[str, .
     return tuple(field for field in fields if field not in removed)
 
 
+def reference_annotation(name: str) -> str:
+    """
+    The annotation of `query()` that a foreign key served as the `id_field` of the row it references is read from: of a
+    prefix of its own, which no key, such as one named geometry, takes for that of the geometries.
+    """
+    return f"_oapif_ref_{name}"
+
+
 class OapifCollection[M: Model]:
     """
     Base class used to customize authorization and model operations.
@@ -271,6 +291,17 @@ class OapifCollection[M: Model]:
             The largest distance, in the unit of the storage CRS, between an arc and the segments that stand for it
             when a client asks for the curves linearized. Defaults to None, which draws a quarter of a circle with 32
             segments, as PostGIS does.
+        id_field:
+            A model field served as the feature id instead of the primary key, such as an id that the versions of a
+            feature share, read-only: not a relation, and not null. The collection must keep its values unique among
+            the rows of `get_queryset(request)`: they are not checked, and a duplicate makes `/items/{id}` fail. A
+            foreign key to its model is served as that field of the row it references.
+        etag_field:
+            A char, text, UUID or integer field of the model whose value is the entity tag of a feature, such as the id
+            of its version: sent in the `ETag` header, served read-only among the properties, and evaluated against
+            the `If-Match` header of a `PUT`, `PATCH` or `DELETE` by `check_if_match()`.
+        if_match_required:
+            With `etag_field`, refuse a `PUT`, `PATCH` or `DELETE` without `If-Match` with a 428 Precondition Required.
     """
 
     id: str
@@ -283,6 +314,9 @@ class OapifCollection[M: Model]:
     exclude: tuple[str, ...] = ()
     ordering: tuple = ()
     linearization_tolerance: float | None = None
+    id_field: str | None = None
+    etag_field: str | None = None
+    if_match_required: bool = False
 
     def __init__(self, model: type[M]) -> None:
         cls = type(self)
@@ -290,6 +324,10 @@ class OapifCollection[M: Model]:
         self.opts = model._meta
         self.id = getattr(cls, "id", model._meta.label_lower)
         self.title = getattr(cls, "title", model._meta.label)
+        # the collections registered with this one, which OAPIF sets: those of the models its foreign keys reference
+        # tell which keys are served as an id_field
+        self.collections: dict[str, OapifCollection] = {}
+        self._properties_schemas: dict[tuple, type[Schema]] = {}
 
         model_fields = model._meta.get_fields()
 
@@ -326,6 +364,28 @@ class OapifCollection[M: Model]:
             field.name: field.remote_field.model for field in model_fields if isinstance(field, ForeignKey)
         }
 
+        # refused as the collection is registered rather than at its first request: a key would be served as its row,
+        # and a null as "None", which no item URL looks up
+        if self.id_field and (
+            not (id_field := model._meta.get_field(self.id_field)).concrete or id_field.is_relation or id_field.null
+        ):
+            raise ImproperlyConfigured(
+                f"The id_field '{self.id_field}' of {model} is not a field of its own, neither a relation nor one that "
+                "can be null."
+            )
+        # the types whose value the ETag header, which takes it as a string, and the property write alike, and never
+        # null, which would be served as "None", which no If-Match could match
+        tag_types = (CharField, TextField, UUIDField, IntegerField)
+        if self.etag_field and (
+            not isinstance(tag_field := model._meta.get_field(self.etag_field), tag_types) or tag_field.null
+        ):
+            raise ImproperlyConfigured(
+                f"The etag_field '{self.etag_field}' of {model} is not a char, text, UUID or integer field that cannot "
+                "be null."
+            )
+        if self.if_match_required and not self.etag_field:
+            raise ImproperlyConfigured(f"The collection of {model} requires If-Match, but has no etag_field.")
+
     def storage_crs(self) -> CRS | None:
         """The CRS the geometries are stored in, or None for a collection without geometry."""
         if self.srid is None:
@@ -357,7 +417,20 @@ class OapifCollection[M: Model]:
         self, request: HttpRequest, crs: CRS, bbox: BBox | None = None, bbox_crs: CRS | None = None
     ) -> QuerySet[M]:
         qs = self.get_queryset(request)
-        qs = qs.only("pk", *self.get_fields(request))
+        fields = self.get_fields(request)
+        qs = qs.only("pk", *(name for name in (self.id_field, self.etag_field) if name), *fields)
+        # the id_field of the rows the foreign keys reference, which they are served as: in the query, not row by row,
+        # and in a subquery rather than a join, which would leave out a row whose key the database does not check, as
+        # legacy schemas have, once the row it references is gone, rather than serve it null
+        references = {
+            reference_annotation(name): Subquery(
+                self.opts.get_field(name).related_model._base_manager.filter(pk=OuterRef(name)).values(id_field.name)
+            )
+            for name, id_field in self.reference_id_fields().items()
+            if name in fields
+        }
+        if references:
+            qs = qs.annotate(**references)
         if geom_field := self.geometry_field:
             qs = qs.annotate(_oapif_geometry=AsWKB(self._geometry_in(crs)))
             if bbox is not None:
@@ -392,16 +465,38 @@ class OapifCollection[M: Model]:
 
     def resolve_item_id(self, request: HttpRequest, item_id: str) -> str:
         """
-        Hook for mapping an item id sent by a client to the primary key of the row it stands for.
+        Hook for mapping an item id sent by a client to the value to match in `id_field`, or without one in the
+        primary key, of the row it stands for.
 
         The id comes from an item URL (`/items/{itemId}`) or from a foreign key referencing this collection in a
         write. By default it is returned unchanged.
 
         A collection whose rows get replaced, such as versions, can return the key of the current row for the id
         of a replaced one: a client like QGIS keeps sending the id it read, even after a newer version replaced
-        that row.
+        that row. An `id_field` that the versions share spares that.
         """
         return item_id
+
+    def reference_id_fields(self) -> dict[str, ModelField]:
+        """
+        The foreign keys served as the `id_field` of the rows they reference, and those fields, by the name of the key:
+        the keys to the primary key of a model whose collections serve their features by an `id_field`.
+        """
+        references = {}
+        for field in self.opts.get_fields():
+            if not isinstance(field, ForeignKey) or field.primary_key or not field.target_field.primary_key:
+                continue
+            model = field.related_model
+            id_fields = {other.id_field for other in self.collections.values() if other.model is model}
+            # a value would be the id of a feature in one collection and not in the other
+            if len(id_fields) > 1:
+                raise ImproperlyConfigured(
+                    f"The foreign key {self.opts.label}.{field.name} references {model._meta.label}, whose collections "
+                    "serve their features by different id_field values"
+                )
+            if id_fields and (id_field := id_fields.pop()):
+                references[field.name] = model._meta.get_field(id_field)
+        return references
 
     def get_related_queryset(self, request: HttpRequest, field: ForeignKey) -> QuerySet:
         """
@@ -411,6 +506,9 @@ class OapifCollection[M: Model]:
         As the queryset of `formfield_for_foreignkey` in the Django admin, it can keep fewer, such as those of the
         user: another key is refused, as one to a row that does not exist. The `limit_choices_to` of the key applies on
         top, as it does in the admin.
+
+        A key to a model whose collections have an `id_field` is looked up by it: the queryset must then keep a single
+        row of each id, as `get_queryset()` must, such as the current versions, or the key takes any of them.
         """
         return field.related_model._default_manager.all()
 
@@ -442,6 +540,14 @@ class OapifCollection[M: Model]:
         readonly_types = (GeneratedField, FileField)
         readonly_fields = {f.name for f in self.model._meta.get_fields() if isinstance(f, readonly_types)}
         return tuple(set(self.readonly_fields) | readonly_fields)
+
+    def _readonly_fields(self, request: HttpRequest) -> tuple[str, ...]:
+        """
+        The fields not accepted in writes: those of `get_readonly_fields()`, and the `id_field` and the `etag_field`,
+        the server's to keep whatever an override returns, as one without super() would: an id_field left out of a PUT
+        would take its default, a fresh id.
+        """
+        return (*self.get_readonly_fields(request), *(name for name in (self.id_field, self.etag_field) if name))
 
     def save_model(self, _request: HttpRequest, obj: M, _change: bool) -> None:
         """Given a model instance save it to the database."""
@@ -481,6 +587,53 @@ class OapifCollection[M: Model]:
         """
         codename = get_permission_codename("delete", self.opts)
         return request.user.has_perm(f"{self.opts.app_label}.{codename}")
+
+    def check_if_match(self, request: HttpRequest, obj: M, etags: list[str]) -> None:
+        """
+        Hook evaluating the `If-Match` header before a `PUT`, `PATCH` or `DELETE` of `obj`, the row the item URL
+        resolved to. Called only when the header is present and `etag_field` is set, in the transaction of the write,
+        from the lookup of `obj` to its save or deletion.
+
+        `etags` are the entity tags of the header, in order, unquoted, a weak one `W/"…"` as its strong one, and
+        `["*"]` for `*`, the bare wildcard. A tag `"*"` stays quoted, not to be taken for it. RFC 9110 13.1.1 compares
+        strong tags only, but compression, as Django's GZipMiddleware or nginx apply it, weakens the tag of a response,
+        and the tag is that of the version of the feature, the same in all its encodings, rather than of their bytes.
+
+        By default, it passes on `*` or on a tag equal to the value of `etag_field`, and raises a 412 Precondition
+        Failed otherwise. It locks the row first, until the write commits: of two writes with the same tag, the second
+        waits for the first, then finds the tag changed, or the row out of `get_queryset()`, as one that a new version
+        replaced. A row of a view that PostgreSQL cannot lock, one that joins, groups or unites, takes a lock of the API
+        instead, which only its writes wait for.
+
+        An override may raise an exception of its own, and is responsible for the atomicity of its check and the
+        write: it takes the locks it needs, the lookup of `obj` taking none, as a lock there would come before those
+        of `save_model()`, and could deadlock with them.
+        """
+        if "*" in etags:
+            return
+        self._lock(obj)
+        # the tag as the collection serves it, once the row is locked: none for a row it no longer serves
+        tag = self.get_queryset(request).filter(pk=obj.pk).values_list(self.etag_field, flat=True).first()
+        if tag is None or str(tag) not in etags:
+            raise HttpError(412, "The feature has changed since it was read")
+
+    def _lock(self, obj: M) -> None:
+        """
+        Lock the row of `obj` until the transaction commits, by its key alone, as the queryset of the collection may
+        join or aggregate, which no lock can take. Nor can a view that joins, groups or unites, as the ones QGIS
+        projects edit through with INSTEAD OF triggers: the row then takes an advisory lock of its table and key.
+        """
+        using = router.db_for_write(self.model)
+        try:
+            # in a savepoint, which the refusal rolls back to, rather than the transaction of the write
+            with transaction.atomic(using=using):
+                rows = self.model._base_manager.db_manager(using).select_for_update().filter(pk=obj.pk)
+                rows.values_list("pk").first()
+        except NotSupportedError:
+            with connections[using].cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", [self.opts.db_table, str(obj.pk)]
+                )
 
     @cached_property
     def curved(self) -> bool:
@@ -549,6 +702,29 @@ class OapifCollection[M: Model]:
         *,
         extra: ExtraValues = "forbid",
     ) -> type[Schema]:
+        # the foreign keys served as the id_field of the rows they reference
+        id_fields = {
+            field_name: id_field
+            for field_name, id_field in self.reference_id_fields().items()
+            if properties_fields == "__all__" or field_name in properties_fields
+        }
+        # built once for each of its arguments: ninja caches a model schema by its base class too, the new one each
+        # build makes, and would keep one more with every request
+        key = tuple(value if isinstance(value, str) else tuple(value) for value in (properties_fields, optional_fields))
+        key += (extra, tuple(id_fields.items()))
+        if (schema := self._properties_schemas.get(key)) is None:
+            schema = self._properties_schemas[key] = self._build_properties_schema(
+                properties_fields, optional_fields, extra, id_fields
+            )
+        return schema
+
+    def _build_properties_schema(
+        self,
+        properties_fields: tuple[str, ...] | Literal["__all__"],
+        optional_fields: tuple[str, ...] | Literal["__all__"],
+        extra: ExtraValues,
+        id_fields: dict[str, ModelField],
+    ) -> type[Schema]:
         # ninja caches model schemas by model, name and fields, but not by config: were the name the
         # same for every extra behaviour, the output schema built by a GET would be handed to the next
         # POST, which would then silently drop unknown properties instead of rejecting them
@@ -579,16 +755,48 @@ class OapifCollection[M: Model]:
         if temporal:
             serialize = field_serializer(*temporal, when_used="json-unless-none", check_fields=False)
             body["serialize_temporal"] = serialize(DjangoJSONEncoder().default)
-        return new_class(name, (ModelSchema,), exec_body=lambda namespace: namespace.update(body))
+        schema = new_class(name, (ModelSchema,), exec_body=lambda namespace: namespace.update(body))
+        # the references, which query() annotates: declared again on a subclass, where they keep their position, as
+        # ninja would warn of them declared along Meta.fields
+        references = {
+            field_name: self._reference_property(field_name, id_field, optional_fields, extra)
+            for field_name, id_field in id_fields.items()
+        }
+        if references:
+            schema = create_model(name, __base__=schema, __module__=__name__, **references)
+        return schema
+
+    def _reference_property(
+        self,
+        name: str,
+        id_field: ModelField,
+        optional_fields: tuple[str, ...] | Literal["__all__"],
+        extra: ExtraValues,
+    ) -> tuple:
+        """The type and the field of the property of a foreign key served as the `id_field` of the row it references."""
+        _, info = get_schema_field(
+            self.opts.get_field(name), optional=optional_fields == "__all__" or name in optional_fields
+        )
+        python_type = TYPES.get(id_field.get_internal_type(), str)
+        serving = extra != "forbid"
+        # ninja makes a key that can be null, or is optional, default to None; any key is served null once the row it
+        # references is gone, which a key the database does not check outlives
+        if info.default is None or serving:
+            python_type = python_type | None
+        # read from the annotation of query() by the schemas that serve the features, those that ignore extra
+        # properties, and by its name only in writes, which would take the annotation for the property otherwise
+        alias = reference_annotation(name) if serving else None
+        field = Field(info.default, title=info.title, description=info.description, validation_alias=alias)
+        return python_type, field
 
     def get_feature_input_schema(self, request: HttpRequest) -> type[Feature]:
-        fields = without(self.get_fields(request), self.get_exclude(request), self.get_readonly_fields(request))
+        fields = without(self.get_fields(request), self.get_exclude(request), self._readonly_fields(request))
         PropertiesSchema = self.get_properties_schema(fields)
         GeometrySchema = self.get_geometry_schema()
         return Feature[GeometrySchema, PropertiesSchema]
 
     def get_feature_patch_schema(self, request: HttpRequest) -> type[FeaturePatch]:
-        fields = without(self.get_fields(request), self.get_exclude(request), self.get_readonly_fields(request))
+        fields = without(self.get_fields(request), self.get_exclude(request), self._readonly_fields(request))
         PropertiesSchema = self.get_properties_schema(fields)
         GeometrySchema = self.get_geometry_schema()
         return FeaturePatch[GeometrySchema, PatchSchema[PropertiesSchema]]
@@ -627,12 +835,16 @@ class OapifCollection[M: Model]:
             flatten_types(field_props, annotation, field_name in required_fields)
             describe_field(self.opts.get_field(field_name), field_props, annotation)
 
-        # the primary key identifies the features
-        if (pk_props := schema["properties"].get(self.opts.pk.name)) is not None:
-            pk_props["x-ogc-role"] = "id"
+        # the field that identifies the features: id_field, or the primary key
+        if (id_props := schema["properties"].get(self.id_field or self.opts.pk.name)) is not None:
+            id_props["x-ogc-role"] = "id"
+        # not a role of OGC API - Features Part 5, but a proposal: where a client finds the entity tag of each feature
+        # it reads, to send in If-Match, rather than in the ETag of a GET of each
+        if self.etag_field and (etag_props := schema["properties"].get(self.etag_field)) is not None:
+            etag_props["x-ogc-role"] = "etag"
 
         # served but not written, which QGIS makes read-only fields of
-        for field_name in self.get_readonly_fields(request):
+        for field_name in self._readonly_fields(request):
             if field_name in schema["properties"]:
                 schema["properties"][field_name]["readOnly"] = True
 
@@ -695,7 +907,11 @@ class OapifCollection[M: Model]:
             field.verbose_name = name.replace("_", " ")
         if isinstance(field, GeometryField):
             return {"title": title_if_lower(field.verbose_name), "format": geometry_format(field)}
-        python_type, info = get_schema_field(field, optional=True)
+        if (id_field := self.reference_id_fields().get(name)) is not None:
+            # a foreign key served as the id_field of the row it references, which filters compare it with
+            python_type, info = self._reference_property(name, id_field, "__all__", "forbid")
+        else:
+            python_type, info = get_schema_field(field, optional=True)
         namespace = {"__module__": __name__, "__annotations__": {"value": python_type}, "value": info}
         schema = type("PropertySchema", (Schema,), namespace).model_json_schema(
             by_alias=False, schema_generator=NinjaGenerateJsonSchema
@@ -720,7 +936,7 @@ class OapifCollection[M: Model]:
             for position, name in enumerate(missing, start=len(schema["properties"]) + 1):
                 props = properties[name] = self.field_json_schema(name, fields[name])
                 props["x-ogc-propertySeq"] = position
-                if name == self.opts.pk.name:
+                if name == (self.id_field or self.opts.pk.name):
                     props["x-ogc-role"] = "id"
         for props in properties.values():
             if (geom_format := props.get("format", "")).startswith("geometry-"):
@@ -871,6 +1087,10 @@ class OapifCollection[M: Model]:
             return self._jsonfg_feature(schema, obj, geometry, crs, **members)
         return self._feature(self.get_feature_output_schema(request), obj, geometry)
 
+    def _feature_id(self, obj: M) -> str:
+        """The id of the feature of a row: the value of `id_field`, or the primary key."""
+        return str(getattr(obj, self.id_field or "pk"))
+
     def _geometry_of(self, obj: M, bounds: list | None = None) -> dict | None:
         wkb = getattr(obj, "_oapif_geometry", None)
         return jsonfg.loads(bytes(wkb), bounds) if wkb else None
@@ -898,7 +1118,7 @@ class OapifCollection[M: Model]:
         # a GeoJSON reader gets no geometry rather than a curve it does not know
         if geometry is not None and not jsonfg.is_geojson(geometry):
             geometry = None
-        return schema(type="Feature", id=str(obj.pk), geometry=geometry, properties=obj)
+        return schema(type="Feature", id=self._feature_id(obj), geometry=geometry, properties=obj)
 
     def _jsonfg_feature(
         self, schema: type[JsonFgFeature], obj: M, geometry: dict | None, crs: CRS, **members
@@ -911,7 +1131,9 @@ class OapifCollection[M: Model]:
             place = None
         else:
             geometry, place = None, geometry
-        return schema(type="Feature", id=str(obj.pk), geometry=geometry, place=place, properties=obj, **members)
+        return schema(
+            type="Feature", id=self._feature_id(obj), geometry=geometry, place=place, properties=obj, **members
+        )
 
     def validate_feature_input_or_raise(self, request: HttpRequest, feature: Feature) -> Feature:
         schema = self.get_feature_input_schema(request)
