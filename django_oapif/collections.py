@@ -824,8 +824,11 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         validate_new_key_or_raise(collection, item)
         collection.save_model(request, item, False)
         if collection.id_field:
-            # that of the row as saved, which save_model() may have made of another row, leaving its key on the item
-            item.refresh_from_db(fields=[collection.id_field])
+            # that of the row as saved, which save_model() may have made of another row, leaving its key on the item,
+            # or of none, such as a feature kept for review: the item keeps its own then
+            rows = collection.model._base_manager.filter(pk=item.pk)
+            if (saved := rows.values_list(collection.id_field, flat=True).first()) is not None:
+                setattr(item, collection.id_field, saved)
         location = request.build_absolute_uri(f"items/{collection._feature_id(item)}")
         item = collection.query(request, DEFAULT_CRS).filter(pk=item.pk).first()
         if item is None:

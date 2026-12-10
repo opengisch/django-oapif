@@ -3709,6 +3709,20 @@ class TestFeatureIds(TestCase):
         self.assertEqual(created["Location"], f"http://testserver{self.url}/{row.feature}")
         self.assertEqual(created.json()["id"], str(row.feature))
 
+    def test_created_item_saved_on_no_row_is_located_by_its_own_id(self):
+        # save_model() keeping it for review, rather than saving it: refreshed from no row, a server error
+        def keep_for_review(request, obj, change):
+            pass
+
+        with patch.object(oapif.collections["tests.versioned"], "save_model", keep_for_review):
+            created = self.client.post(
+                self.url, versioned_feature(name="sent"), headers=headers, content_type="application/json"
+            )
+
+        self.assertEqual(created.status_code, 201)
+        self.assertRegex(created["Location"], rf"^http://testserver{self.url}/[0-9a-f-]{{36}}$")
+        self.assertFalse(Versioned.objects.filter(name="sent").exists())
+
     def test_schemas_give_the_id_role_to_the_id_field(self):
         for resource in ("schema", "queryables"):
             with self.subTest(resource=resource):
