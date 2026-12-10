@@ -143,7 +143,8 @@ envelope: "ENVELOPE"i "(" number number number number ")"
 
 bbox: "BBOX"i "(" full_number "," full_number "," full_number "," full_number ("," full_number "," full_number)? ")"
 
-BOOLEAN.2: ( "TRUE"i | "FALSE"i)
+// not the start of a name, such as true_north
+BOOLEAN.2: /(?i:TRUE|FALSE)(?![a-zA-Z_:0-9.])/
 
 DOUBLE_QUOTED: "\"" /.*?/ "\""
 // CQL2 escapes a quote as '' or \'
