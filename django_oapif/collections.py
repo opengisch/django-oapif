@@ -266,8 +266,8 @@ def filter_or_raise(
 ) -> QuerySet:
     """
     The items matching a CQL2 filter. A filter that cannot be applied is a client error: one naming what is not a
-    queryable, but also one comparing a property with a value of another type, which Django finds out as it builds
-    the lookups.
+    queryable, but also one comparing a property with a value Django cannot convert to its type, which it finds out
+    as it builds the lookups.
     """
     fields = collection.queryable_fields(request, query)
     # a foreign key served as the id_field of the row it references is compared with that field

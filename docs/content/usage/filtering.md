@@ -22,8 +22,10 @@ A filter applies with the other parameters: the items match both the `filter` an
 `numberMatched` and the paging links account for it.
 
 A filter that cannot be applied is rejected with a `400 Bad Request`, which says why. This covers a syntax error,
-a property that is not a [queryable](#queryables), a value of the wrong type, and an operator or function that is
-not supported.
+a property that is not a [queryable](#queryables), a value that cannot be converted to the type of the property,
+such as `floors = 'three'`, and an operator or function that is not supported. A value that can be converted is
+compared once converted: `floors = '3'` is `floors = 3`, and a boolean property takes `1` and `0` for `TRUE` and
+`FALSE`.
 
 ## Supported expressions
 
