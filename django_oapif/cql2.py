@@ -112,9 +112,12 @@ def like_regex(pattern: str) -> str:
 @dataclass(frozen=True)
 class Property:
     name: str
+    # the field its values are of: the id_field of the rows a foreign key references, for one served as it
     field: Field
     # the lookup of the property, its name unless it is served from another field
     path: str
+    # whether it can be null, which no comparison matches: a foreign key, whatever field it is served as
+    null: bool
 
 
 @dataclass(frozen=True)
@@ -142,14 +145,13 @@ def describe(operand) -> str:
 class Translator:
     """
     Translates a parsed filter to Django lookups, on the given fields, its geometries being in the given SRID, and the
-    properties served from another field, such as a foreign key from the id_field of the row it references, compared
-    with the lookups given for them.
+    foreign keys served as a field of the rows they reference, by name, compared and typed as that field.
     """
 
-    def __init__(self, fields: dict[str, Field], srid: int, lookups: dict[str, str]) -> None:
+    def __init__(self, fields: dict[str, Field], srid: int, references: dict[str, Field]) -> None:
         self.fields = fields
         self.srid = srid
-        self.lookups = lookups
+        self.references = references
 
     def condition(self, node, negated: bool = False) -> Q:
         """
@@ -168,7 +170,7 @@ class Translator:
         if negated == (getattr(node, "not_", False) or isinstance(node, ast.NotEqual)):
             return q
         # the negation of Django matches the null values, so they are left out
-        not_null = [Q(**{f"{prop.path}__isnull": False}) for prop in properties if prop.field.null]
+        not_null = [Q(**{f"{prop.path}__isnull": False}) for prop in properties if prop.null]
         return reduce(and_, not_null, ~q)
 
     def predicate(self, node) -> tuple[Q, list[Property]]:
@@ -231,7 +233,9 @@ class Translator:
         if isinstance(node, ast.Attribute):
             if (field := self.fields.get(node.name)) is None:
                 raise FilterError(f"'{node.name}' is not a queryable")
-            return Property(node.name, field, self.lookups.get(node.name, node.name))
+            if (served := self.references.get(node.name)) is not None:
+                return Property(node.name, served, f"{node.name}__{served.name}", field.null)
+            return Property(node.name, field, node.name, field.null)
         if isinstance(node, ast.Function):
             return self.function(node)
         if isinstance(node, values.Geometry):
@@ -294,12 +298,12 @@ class Translator:
         return operand
 
 
-def to_q(text: str, fields: dict[str, Field], srid: int, lookups: dict[str, str] | None = None) -> Q:
+def to_q(text: str, fields: dict[str, Field], srid: int, references: dict[str, Field] | None = None) -> Q:
     """
-    The lookups of a CQL2 text filter, on the given fields, its geometries being in the given SRID, and the properties
-    of `lookups` compared with the lookup given for each.
+    The lookups of a CQL2 text filter, on the given fields, its geometries being in the given SRID, and the foreign
+    keys of `references` compared as the field of the rows they reference that each is served as.
     """
     try:
-        return Translator(fields, srid, lookups or {}).condition(parse(text))
+        return Translator(fields, srid, references or {}).condition(parse(text))
     except RecursionError as e:
         raise FilterError("The filter is nested too deeply") from e

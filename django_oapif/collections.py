@@ -269,13 +269,9 @@ def filter_or_raise(
     """
     fields = collection.queryable_fields(request, query)
     # a foreign key served as the id_field of the row it references is compared with that field
-    lookups = {
-        name: f"{name}__{id_field.name}"
-        for name, id_field in collection.reference_id_fields().items()
-        if name in fields
-    }
+    references = {name: id_field for name, id_field in collection.reference_id_fields().items() if name in fields}
     try:
-        return query.filter(cql2.to_q(filter_expr, fields, filter_crs.srid, lookups))
+        return query.filter(cql2.to_q(filter_expr, fields, filter_crs.srid, references))
     except DjangoValidationError as e:
         raise HttpError(400, f"Invalid filter: {' '.join(e.messages)}")
     except (cql2.FilterError, FieldError, ValueError, TypeError) as e:

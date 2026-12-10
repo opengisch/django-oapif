@@ -3787,6 +3787,35 @@ class TestFeatureIds(TestCase):
                 ids = [feature["id"] for feature in response.json()["features"]]
                 self.assertCountEqual(ids, [str(row.pk) for row in expected])
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_filters_type_a_reference_as_the_id_field(self):
+        # typed as a key, a reference was refused against the UUID it is served as, and taken against another key,
+        # which the database then refused: a server error
+        class References(models.Model):
+            class Meta:
+                app_label = "tests"
+
+            id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+            versioned = models.ForeignKey(Versioned, on_delete=models.CASCADE, related_name="+")
+            point = models.ForeignKey(Point_2056_10fields, null=True, on_delete=models.CASCADE, related_name="+")
+
+        with connection.schema_editor() as editor:
+            editor.create_model(References)
+        collection = AllowAnyCollection(References)
+        collection.collections = oapif.collections
+        # its id is the feature it references
+        row = References.objects.create(id=self.feature, versioned=self.current)
+        References.objects.create(versioned=self.other)
+        url = f"{collections_url}/{collection.id}/items"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            same_type = self.client.get(url, {"filter": "versioned = id"})
+            other_type = self.client.get(url, {"filter": "versioned = point"})
+
+        self.assertEqual(same_type.status_code, 200)
+        self.assertEqual([feature["id"] for feature in same_type.json()["features"]], [str(row.pk)])
+        self.assertEqual(other_type.status_code, 400)
+
     def test_reference_is_written_as_the_id_field(self):
         alias = uuid.uuid4()
 
