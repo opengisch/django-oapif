@@ -4178,7 +4178,9 @@ class TestEtags(TestCase):
             ("*", 200),
             (None, 200),
             ('"stale"', 412),
-            ('W/"{}"', 412),
+            # as compression weakens the ETag of a response
+            ('W/"{}"', 200),
+            ('W/"stale"', 412),
             # an ordinary tag, not the bare wildcard
             ('"*"', 412),
             # not an entity tag, which is quoted
@@ -4218,6 +4220,17 @@ class TestEtags(TestCase):
             deleted = self.write("delete", url, f'"stale", {tag}')
 
         self.assertEqual((tag, deleted.status_code), ('"v1,draft"', 200))
+
+    @modify_settings(MIDDLEWARE={"prepend": "django.middleware.gzip.GZipMiddleware"})
+    def test_if_match_takes_back_an_etag_weakened_by_compression(self):
+        # every write sending back the ETag of a compressed response was refused
+        # long enough to be compressed, which GZipMiddleware leaves out when its up to 100 random bytes outweigh it
+        Versioned.objects.filter(pk=self.version.pk).update(name="a long name " * 20)
+        tag = self.client.get(self.url, headers={"Accept-Encoding": "gzip"})["ETag"]
+
+        response = self.write("patch", self.url, tag)
+
+        self.assertEqual((tag, response.status_code), (f'W/"{self.version.tag}"', 200))
 
     def test_if_match_can_be_required(self):
         with patch.object(oapif.collections["tests.versioned"], "if_match_required", True):
@@ -4259,7 +4272,7 @@ class TestEtags(TestCase):
                 untagged = self.write("patch", self.url, '"a"')
 
         self.assertEqual((refused.status_code, anything.status_code), (409, 409))
-        self.assertEqual(calls, [(self.version.pk, ["a", 'W/"b"', "c", '"*"']), (self.version.pk, ["*"])])
+        self.assertEqual(calls, [(self.version.pk, ["a", "b", "c", '"*"']), (self.version.pk, ["*"])])
         self.assertEqual((absent.status_code, untagged.status_code), (200, 412))
 
     @isolate_apps("django_oapif_tests.tests")

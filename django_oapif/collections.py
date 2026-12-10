@@ -368,9 +368,13 @@ def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, i
         if parse_if_match(header) != ["*"]:
             raise HttpError(412, "The features of this collection have no entity tag, which If-Match could match")
         return
-    # unquoted for the strong tags only, a weak one never matching them, but "*", an ordinary tag, which is not the bare
+    # unquoted, a weak one as a strong one: compression weakens the tag of a response, which is that of the version of
+    # the feature rather than of the bytes of one of its encodings; but "*", an ordinary tag, which is not the bare
     # wildcard * that RFC 9110 has
-    etags = [tag[1:-1] if tag.startswith('"') and tag != '"*"' else tag for tag in parse_if_match(header)]
+    etags = []
+    for tag in parse_if_match(header):
+        tag = tag.removeprefix("W/")
+        etags.append(tag if tag in ("*", '"*"') else tag[1:-1])
     collection.check_if_match(request, item, etags)
 
 

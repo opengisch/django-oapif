@@ -594,16 +594,16 @@ class OapifCollection[M: Model]:
         resolved to. Called only when the header is present and `etag_field` is set, in the transaction of the write,
         from the lookup of `obj` to its save or deletion.
 
-        `etags` are the entity tags of the header, in order: a strong one unquoted, a weak one as it is sent, `W/"…"`,
-        so that it never equals a strong one, and `["*"]` for `*`, the bare wildcard. A strong tag `"*"` stays quoted,
-        not to be taken for it.
+        `etags` are the entity tags of the header, in order, unquoted, a weak one `W/"…"` as its strong one, and
+        `["*"]` for `*`, the bare wildcard. A tag `"*"` stays quoted, not to be taken for it. RFC 9110 13.1.1 compares
+        strong tags only, but compression, as Django's GZipMiddleware or nginx apply it, weakens the tag of a response,
+        and the tag is that of the version of the feature, the same in all its encodings, rather than of their bytes.
 
-        By default, as RFC 9110 13.1.1 compares them, it passes on `*` or on a strong tag equal to the value of
-        `etag_field`, and raises a 412 Precondition Failed otherwise: a weak tag never matches. It locks the row first,
-        until the write commits: of two writes with the same tag, the second waits for the first, then finds the tag
-        changed, or the row out of `get_queryset()`, as one that a new version replaced. A row of a view that
-        PostgreSQL cannot lock, one that joins, groups or unites, takes a lock of the API instead, which only its
-        writes wait for.
+        By default, it passes on `*` or on a tag equal to the value of `etag_field`, and raises a 412 Precondition
+        Failed otherwise. It locks the row first, until the write commits: of two writes with the same tag, the second
+        waits for the first, then finds the tag changed, or the row out of `get_queryset()`, as one that a new version
+        replaced. A row of a view that PostgreSQL cannot lock, one that joins, groups or unites, takes a lock of the API
+        instead, which only its writes wait for.
 
         An override may raise an exception of its own, and is responsible for the atomicity of its check and the
         write: it takes the locks it needs, the lookup of `obj` taking none, as a lock there would come before those

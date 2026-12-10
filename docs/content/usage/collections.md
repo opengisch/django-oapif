@@ -135,19 +135,22 @@ class ParcelCollection(OapifCollection):
   to find it. Leaving it out of the properties, with `fields` or `exclude`, leaves the clients that read the tags in
   `/items`, such as QGIS, without them: with `if_match_required`, their writes are refused.
 - A `PUT`, `PATCH` or `DELETE` with an `If-Match` header is refused with a `412 Precondition Failed` when none of its
-  entity tags is the one of the feature, nor the bare `*`: the feature has changed since the client read it. A weak
-  tag, `W/"…"`, never matches, nor does `"*"`, an ordinary tag. A collection without `etag_field`, whose features have
-  no entity tag, refuses any `If-Match` but `*`, as RFC 9110 does: the tag of the client is none the server gave. With
-  `if_match_required`, which takes an `etag_field`, a write without the header is refused with a
-  `428 Precondition Required`. The header is evaluated once the feature is found and the write allowed, a `404` or a
-  `403` coming first, and before the content is read.
-- [`check_if_match()`](#hooks) evaluates the header, with its strong tags unquoted but `"*"`, and `["*"]` for the bare
-  `*`. A write runs in a transaction from the lookup of its feature to its save, in which the default locks the row
-  before it compares its tag: of two writes with the same tag, the second waits for the first, then is refused. A
-  view that PostgreSQL cannot lock a row of, one that joins, groups or unites, such as those QGIS projects edit
-  through with `INSTEAD OF` triggers, takes an advisory lock of its key instead, which the writes of the API wait for,
-  but not the others. An override can refuse a write by an exception of its own, and takes the locks it needs itself:
-  the lookup takes none, which would come before those of `save_model()`.
+  entity tags is the one of the feature, nor the bare `*`: the feature has changed since the client read it. A weak tag,
+  `W/"…"`, matches as its strong one: compression, as Django's `GZipMiddleware` or nginx's `gzip` apply it, weakens the
+  `ETag` of a response, and the tag is that of the version of the feature, the same in all its encodings, rather than of
+  their bytes, which RFC 9110 compares strong tags for. Apache's `mod_deflate` appends `-gzip` to the tag instead, which
+  no feature then matches, unless `DeflateAlterETag NoChange` keeps it. `"*"`, an ordinary tag, does not match as the
+  wildcard. A collection without `etag_field`, whose features have no entity tag, refuses any `If-Match` but `*`, as RFC
+  9110 does: the tag of the client is none the server gave. With `if_match_required`, which takes an `etag_field`, a
+  write without the header is refused with a `428 Precondition Required`. The header is evaluated once the feature is
+  found and the write allowed, a `404` or a `403` coming first, and before the content is read.
+- [`check_if_match()`](#hooks) evaluates the header, with its tags unquoted, a weak one as its strong one, but `"*"`,
+  and `["*"]` for the bare `*`. A write runs in a transaction from the lookup of its feature to its save, in which the
+  default locks the row before it compares its tag: of two writes with the same tag, the second waits for the first,
+  then is refused. A view that PostgreSQL cannot lock a row of, one that joins, groups or unites, such as those QGIS
+  projects edit through with `INSTEAD OF` triggers, takes an advisory lock of its key instead, which the writes of the
+  API wait for, but not the others. An override can refuse a write by an exception of its own, and takes the locks it
+  needs itself: the lookup takes none, which would come before those of `save_model()`.
 
 This follows the optimistic locking with entity tags of
 [Part 4](https://docs.ogc.org/DRAFTS/20-002r1.html), but for where a client gets the tags: among the properties of the
