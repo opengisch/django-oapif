@@ -293,7 +293,7 @@ class OapifCollection[M: Model]:
             segments, as PostGIS does.
         id_field:
             A model field served as the feature id instead of the primary key, such as an id that the versions of a
-            feature share, read-only. The collection must keep its values unique among the rows of
+            feature share, read-only: not a relation, and not null. The collection must keep its values unique among the rows of
             `get_queryset(request)`: they are not checked, and a duplicate makes `/items/{id}` fail. A foreign key to
             its model is served as that field of the row it references.
         etag_field:
@@ -363,9 +363,15 @@ class OapifCollection[M: Model]:
             field.name: field.remote_field.model for field in model_fields if isinstance(field, ForeignKey)
         }
 
-        # refused as the collection is registered rather than at its first request
-        if self.id_field:
-            model._meta.get_field(self.id_field)
+        # refused as the collection is registered rather than at its first request: a key would be served as its row,
+        # and a null as "None", which no item URL looks up
+        if self.id_field and (
+            not (id_field := model._meta.get_field(self.id_field)).concrete or id_field.is_relation or id_field.null
+        ):
+            raise ImproperlyConfigured(
+                f"The id_field '{self.id_field}' of {model} is not a field of its own, neither a relation nor one that "
+                "can be null."
+            )
         # the types whose value the ETag header, which takes it as a string, and the property write alike, and never
         # null, which would be served as "None", which no If-Match could match
         tag_types = (CharField, TextField, UUIDField, IntegerField)

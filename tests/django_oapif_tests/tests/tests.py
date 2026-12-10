@@ -3980,12 +3980,12 @@ class TestFeatureIds(TestCase):
         self.assertEqual((written.status_code, written.json()["properties"]["versioned"]), (200, str(self.feature)))
 
     def test_collections_of_a_model_agree_on_its_id_field(self):
-        class ByName(AnonReadOnlyCollection):
-            id = "tests.versioned_by_name"
-            id_field = "name"
+        class ByTag(AnonReadOnlyCollection):
+            id = "tests.versioned_by_tag"
+            id_field = "tag"
 
         referencing = oapif.collections["tests.layerwithversionedreference"]
-        with patch.dict(oapif.collections, {ByName.id: ByName(Versioned)}), self.assertRaises(ImproperlyConfigured):
+        with patch.dict(oapif.collections, {ByTag.id: ByTag(Versioned)}), self.assertRaises(ImproperlyConfigured):
             referencing.reference_id_fields()
 
 
@@ -4059,10 +4059,24 @@ class TestEtags(TestCase):
         class IdentifiedByNoField(AnonReadOnlyCollection):
             id_field = "not_a_field"
 
+        # served as str() of the row it references, which no item URL looks up
+        class IdentifiedByAKey(AnonReadOnlyCollection):
+            id_field = "versioned"
+
+        class IdentifiedByAReverseRelation(AnonReadOnlyCollection):
+            id_field = "layerwithversionedreference"
+
+        # a null would be served as "None"
+        class IdentifiedByANullableField(AnonReadOnlyCollection):
+            id_field = "name"
+
         for collection, model in (
             (TaggedByDate, LayerWithDate),
             (TaggedByANullableField, Versioned),
             (RequiringIfMatch, LayerWithDate),
+            (IdentifiedByAKey, LayerWithVersionedReference),
+            (IdentifiedByAReverseRelation, Versioned),
+            (IdentifiedByANullableField, Versioned),
         ):
             with self.subTest(collection=collection.__name__), self.assertRaises(ImproperlyConfigured):
                 collection(model)
