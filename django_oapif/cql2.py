@@ -79,6 +79,17 @@ class Transformer(cql2_text.CQLTransformer):
         half = len(coordinates) // 2
         return values.Envelope(coordinates[0], coordinates[half], coordinates[1], coordinates[half + 1])
 
+    # this one and the next are those of pygeofilter, without the print() that writes what they take to the output of
+    # the server, for anyone sending a filter
+    @v_args(inline=True)
+    def wkt__geometry_with_srid(self, srid, geometry):
+        return {**geometry, "crs": {"type": "name", "properties": {"name": f"urn:ogc:def:crs:EPSG::{srid}"}}}
+
+    @v_args(inline=True)
+    def wkt__multipoint_2(self, *coordinates):
+        # a multipoint whose points are each in parentheses
+        return {"type": "MultiPoint", "coordinates": coordinates}
+
     @v_args(inline=True)
     def boolean_predicate(self, value):
         # an expression as a condition, which only a boolean literal is: TRUE is INCLUDE, and FALSE is EXCLUDE. The

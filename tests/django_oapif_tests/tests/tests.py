@@ -1,11 +1,13 @@
 import datetime
 import decimal
+import io
 import json
 import logging
 import re
 import threading
 import time
 import uuid
+from contextlib import redirect_stdout
 from html.parser import HTMLParser
 from typing import Annotated
 from unittest import skipIf, skipUnless
@@ -3313,6 +3315,22 @@ class TestFilter(TestCase):
             ),
             **{"filter-crs": crs_2056},
         )
+
+    def test_geometries_print_nothing(self):
+        # the parser of pygeofilter printed these two, to the output of the server
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assert_matches(
+                (("S_INTERSECTS(geom,MULTIPOINT((2600000 1200000),(2683000 1248000)))", ["b", "d"]),),
+                **{"filter-crs": crs_2056},
+            )
+            response = self.get("S_INTERSECTS(geom,SRID=2056;POINT(2600000 1200000))")
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(
+            response.json()["detail"],
+            "Invalid filter: The geometries of a filter are in its filter-crs, and take no SRID",
+        )
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_spatial_literals_follow_their_reprojected_edges(self):
         # reprojected along their edges, as a bbox is: the point just inside the south edge of this box used to be
