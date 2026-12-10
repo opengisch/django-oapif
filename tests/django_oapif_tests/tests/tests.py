@@ -3433,6 +3433,20 @@ class TestFilter(TestCase):
 
                 self.assertEqual(response.status_code, 400, response.content)
 
+    def test_an_expression_is_not_a_condition(self):
+        for filter_expr, message in (
+            ("5", "5"),
+            ("field_bool", "the property 'field_bool'"),
+            ("CASEI(field_str_0)", "CASEI(the property 'field_str_0')"),
+            (self.GENEVA, "a geometry"),
+            (f"field_int = 1 AND {self.ZURICH}", "a geometry"),
+        ):
+            with self.subTest(filter=filter_expr):
+                response = self.get(filter_expr)
+
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(response.json()["detail"], f"Invalid filter: Expected a condition, not {message}")
+
     def test_only_cql2_text_is_accepted(self):
         response = self.get("field_int = 1", **{"filter-lang": "cql2-json"})
 

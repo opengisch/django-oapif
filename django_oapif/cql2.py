@@ -81,10 +81,9 @@ class Transformer(cql2_text.CQLTransformer):
 
     @v_args(inline=True)
     def boolean_predicate(self, value):
-        # an expression as a condition, which only a boolean literal is: TRUE is INCLUDE, and FALSE is EXCLUDE
-        if not isinstance(value, bool):
-            raise FilterError(f"Expected a condition, not {value!r}")
-        return ast.Include(not_=not value)
+        # an expression as a condition, which only a boolean literal is: TRUE is INCLUDE, and FALSE is EXCLUDE. The
+        # translator refuses the other ones
+        return ast.Include(not_=not value) if isinstance(value, bool) else value
 
 
 LARK_LOGGER_LOCK = Lock()
@@ -196,6 +195,8 @@ class Translator:
         if isinstance(node, ast.IsNull):
             prop = self.property(self.operand(node.lhs))
             return Q(**{f"{prop.path}__isnull": node.not_ == negated})
+        if not isinstance(node, (ast.Condition, ast.Predicate)):
+            raise FilterError(f"Expected a condition, not {describe(self.operand(node))}")
         q, properties = self.predicate(node)
         if negated == (getattr(node, "not_", False) or isinstance(node, ast.NotEqual)):
             return q
