@@ -3897,9 +3897,32 @@ class TestFeatureIds(TestCase):
         self.assertEqual(missing.status_code, 422)
         self.assertEqual(by_key.status_code, 422)
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_reference_named_geometry_is_no_geometry(self):
+        # annotated as the geometries are, it was read as one: a server error
+        class Located(models.Model):
+            class Meta:
+                app_label = "tests"
+
+            geometry = models.ForeignKey(Versioned, null=True, on_delete=models.CASCADE, related_name="+")
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Located)
+        collection = AllowAnyCollection(Located)
+        collection.collections = oapif.collections
+        Located.objects.create(geometry=self.current)
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            features = self.client.get(f"{collections_url}/{collection.id}/items").json()["features"]
+
+        self.assertEqual(
+            [(feature["geometry"], feature["properties"]["geometry"]) for feature in features],
+            [(None, str(self.feature))],
+        )
+
     def test_reference_is_written_by_its_name_only(self):
         # the annotation the property is read from was taken for it
-        feature = versioned_feature(_oapif_versioned=str(self.feature))
+        feature = versioned_feature(_oapif_ref_versioned=str(self.feature))
 
         response = self.client.post(self.references_url, feature, headers=headers, content_type="application/json")
 

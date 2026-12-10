@@ -256,6 +256,14 @@ def without(fields: tuple[str, ...], *excluded: tuple[str, ...]) -> tuple[str, .
     return tuple(field for field in fields if field not in removed)
 
 
+def reference_annotation(name: str) -> str:
+    """
+    The annotation of `query()` that a foreign key served as the `id_field` of the row it references is read from: of a
+    prefix of its own, which no key, such as one named geometry, takes for that of the geometries.
+    """
+    return f"_oapif_ref_{name}"
+
+
 class OapifCollection[M: Model]:
     """
     Base class used to customize authorization and model operations.
@@ -408,7 +416,7 @@ class OapifCollection[M: Model]:
         # and in a subquery rather than a join, which would leave out a row whose key the database does not check, as
         # legacy schemas have, once the row it references is gone, rather than serve it null
         references = {
-            f"_oapif_{name}": Subquery(
+            reference_annotation(name): Subquery(
                 self.opts.get_field(name).related_model._base_manager.filter(pk=OuterRef(name)).values(id_field.name)
             )
             for name, id_field in self.reference_id_fields().items()
@@ -743,7 +751,7 @@ class OapifCollection[M: Model]:
             python_type = python_type | None
         # read from the annotation of query() by the schemas that serve the features, those that ignore extra
         # properties, and by its name only in writes, which would take the annotation for the property otherwise
-        alias = f"_oapif_{name}" if serving else None
+        alias = reference_annotation(name) if serving else None
         field = Field(info.default, title=info.title, description=info.description, validation_alias=alias)
         return python_type, field
 
