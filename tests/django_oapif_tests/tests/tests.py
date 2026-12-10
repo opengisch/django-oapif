@@ -3379,6 +3379,11 @@ class TestFilter(TestCase):
             with self.subTest(name=name):
                 self.assertEqual(parse(f"{name} = TRUE"), ast.Equal(ast.Attribute(name), True))
 
+    def test_names_may_be_a_single_letter(self):
+        for name in ("x", "Z"):
+            with self.subTest(name=name):
+                self.assertEqual(parse(f"{name} IS NULL"), ast.IsNull(ast.Attribute(name), False))
+
     def test_the_parser_logs_no_conflict(self):
         # pygeofilter has lark log at the debug level, and the grammar leaves the one on ")" on purpose
         parser.cache_clear()
