@@ -3550,6 +3550,38 @@ def versioned_feature(**properties) -> dict:
     return {"type": "Feature", "geometry": None, "properties": properties}
 
 
+def joined_versions() -> AllowAnyCollection:
+    """
+    A collection of the versions through a view that joins, as the views QGIS projects edit through with INSTEAD OF
+    triggers: PostgreSQL locks no row of the nullable side of an outer join. Its model is to define in isolated apps.
+    """
+
+    class JoinedVersioned(models.Model):
+        class Meta:
+            app_label = "tests"
+            managed = False
+            db_table = "tests_joinedversioned"
+
+        feature = models.UUIDField()
+        tag = models.UUIDField()
+        name = models.CharField(max_length=255, null=True)
+
+    class JoinedVersionedCollection(AllowAnyCollection):
+        id_field = "feature"
+        etag_field = "tag"
+
+        def save_model(self, request, obj, change):
+            # to the table, as the view has no trigger
+            Versioned.objects.filter(pk=obj.pk).update(name=obj.name, tag=uuid.uuid4())
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "CREATE VIEW tests_joinedversioned AS SELECT versioned.id, versioned.feature, versioned.tag, versioned.name "
+            "FROM tests_versioned versioned LEFT JOIN tests_versioned same ON same.id = versioned.id"
+        )
+    return JoinedVersionedCollection(JoinedVersioned)
+
+
 class TestFeatureIds(TestCase):
     """A collection serving its features by an id_field: versions, identified by the feature that they share."""
 
@@ -3992,21 +4024,56 @@ class TestEtags(TestCase):
         self.assertEqual(calls, [(self.version.pk, ["a", 'W/"b"', "c", '"*"']), (self.version.pk, ["*"])])
         self.assertEqual((absent.status_code, untagged.status_code), (200, 200))
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_if_match_is_evaluated_on_a_view_whose_rows_cannot_be_locked(self):
+        # every write with If-Match was a server error
+        collection = joined_versions()
+        url = f"{collections_url}/{collection.id}/items/{self.version.feature}"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            stale = self.write("patch", url, '"stale"')
+            current = self.write("patch", url, f'"{self.version.tag}"')
+
+        self.assertEqual((stale.status_code, current.status_code), (412, 200))
+        self.assertEqual(Versioned.objects.get(pk=self.version.pk).name, "changed")
+
 
 class TestConcurrentWrites(TransactionTestCase):
     """Writes in threads of their own, each with its connection and its transaction, which a TestCase would share."""
 
+    def setUp(self):
+        # out of the isolated apps of a test, whose models it would grant permissions on
+        call_command("populate_users")
+        self.editor = User.objects.get(username="demo_editor")
+
     def test_writes_with_the_same_etag_are_one_after_the_other(self):
         # both read the tag before either saved, and both passed: the second overwrote the first unseen
-        call_command("populate_users")
-        editor = User.objects.get(username="demo_editor")
         version = Versioned.objects.create(name="v1")
         url = f"{collections_url}/tests.versioned/items/{version.feature}"
-        collection = oapif.collections["tests.versioned"]
+
+        statuses = self.write_twice(oapif.collections["tests.versioned"], url, version.tag)
+
+        self.assertCountEqual(statuses, [200, 412])
+        self.assertEqual(Versioned.objects.filter(feature=version.feature, current=True).count(), 1)
+
+    @isolate_apps("django_oapif_tests.tests")
+    def test_writes_through_a_view_whose_rows_cannot_be_locked_are_one_after_the_other(self):
+        collection = joined_versions()
+        self.addCleanup(lambda: connection.cursor().execute("DROP VIEW tests_joinedversioned"))
+        version = Versioned.objects.create(name="v1")
+        url = f"{collections_url}/{collection.id}/items/{version.feature}"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            statuses = self.write_twice(collection, url, version.tag)
+
+        self.assertCountEqual(statuses, [200, 412])
+
+    def write_twice(self, collection, url: str, tag: uuid.UUID) -> list[int]:
+        """The statuses of two writes with the same tag at once, each saving late enough for the other to come."""
         save_model = collection.save_model
         clients = [Client(), Client()]
         for client in clients:
-            client.force_login(editor)
+            client.force_login(self.editor)
         barrier = threading.Barrier(len(clients))
         statuses = []
 
@@ -4021,7 +4088,7 @@ class TestConcurrentWrites(TransactionTestCase):
                 response = client.patch(
                     url,
                     versioned_feature(name="changed"),
-                    headers=headers | {"If-Match": f'"{version.tag}"'},
+                    headers=headers | {"If-Match": f'"{tag}"'},
                     content_type="application/json",
                 )
                 statuses.append(response.status_code)
@@ -4034,6 +4101,4 @@ class TestConcurrentWrites(TransactionTestCase):
                 thread.start()
             for thread in threads:
                 thread.join()
-
-        self.assertCountEqual(statuses, [200, 412])
-        self.assertEqual(Versioned.objects.filter(feature=version.feature, current=True).count(), 1)
+        return statuses

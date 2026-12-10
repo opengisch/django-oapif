@@ -21,6 +21,7 @@ from django.core.validators import (
     MinValueValidator,
     RegexValidator,
 )
+from django.db import NotSupportedError, connections, router, transaction
 from django.db.models import (
     Case,
     CharField,
@@ -574,7 +575,9 @@ class OapifCollection[M: Model]:
         By default, as RFC 9110 13.1.1 compares them, it passes on `*` or on a strong tag equal to the value of
         `etag_field`, and raises a 412 Precondition Failed otherwise: a weak tag never matches. It locks the row first,
         until the write commits: of two writes with the same tag, the second waits for the first, then finds the tag
-        changed, or the row out of `get_queryset()`, as one that a new version replaced.
+        changed, or the row out of `get_queryset()`, as one that a new version replaced. A row of a view that
+        PostgreSQL cannot lock, one that joins, groups or unites, takes a lock of the API instead, which only its
+        writes wait for.
 
         An override may raise an exception of its own, and is responsible for the atomicity of its check and the
         write: it takes the locks it needs, the lookup of `obj` taking none, as a lock there would come before those
@@ -582,12 +585,30 @@ class OapifCollection[M: Model]:
         """
         if "*" in etags:
             return
-        # locked by its key alone, as the queryset of the collection may join or aggregate, which no lock can take
-        self.model._base_manager.select_for_update().filter(pk=obj.pk).values_list("pk").first()
+        self._lock(obj)
         # the tag as the collection serves it, once the row is locked: none for a row it no longer serves
         tag = self.get_queryset(request).filter(pk=obj.pk).values_list(self.etag_field, flat=True).first()
         if tag is None or str(tag) not in etags:
             raise HttpError(412, "The feature has changed since it was read")
+
+    def _lock(self, obj: M) -> None:
+        """
+        Lock the row of `obj` until the transaction commits, by its key alone, as the queryset of the collection may
+        join or aggregate, which no lock can take. Nor can a view that joins, groups or unites, as the ones QGIS
+        projects edit through with INSTEAD OF triggers: the row then takes an advisory lock of its table and key.
+        """
+        using = router.db_for_write(self.model)
+        try:
+            # in a savepoint, which the refusal rolls back to, rather than the transaction of the write
+            with transaction.atomic(using=using):
+                self.model._base_manager.db_manager(using).select_for_update().filter(pk=obj.pk).values_list(
+                    "pk"
+                ).first()
+        except NotSupportedError:
+            with connections[using].cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", [self.opts.db_table, str(obj.pk)]
+                )
 
     @cached_property
     def curved(self) -> bool:

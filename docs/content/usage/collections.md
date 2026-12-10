@@ -139,9 +139,11 @@ class ParcelCollection(OapifCollection):
   found and the write allowed, a `404` or a `403` coming first, and before the content is read.
 - [`check_if_match()`](#hooks) evaluates the header, with its strong tags unquoted but `"*"`, and `["*"]` for the bare
   `*`. A write runs in a transaction from the lookup of its feature to its save, in which the default locks the row
-  before it compares its tag: of two writes with the same tag, the second waits for the first, then is refused. An
-  override can refuse a write by an exception of its own, and takes the locks it needs itself: the lookup takes none,
-  which would come before those of `save_model()`.
+  before it compares its tag: of two writes with the same tag, the second waits for the first, then is refused. A
+  view that PostgreSQL cannot lock a row of, one that joins, groups or unites, such as those QGIS projects edit
+  through with `INSTEAD OF` triggers, takes an advisory lock of its key instead, which the writes of the API wait for,
+  but not the others. An override can refuse a write by an exception of its own, and takes the locks it needs itself:
+  the lookup takes none, which would come before those of `save_model()`.
 
 This follows the optimistic locking with entity tags of
 [Part 4](https://docs.ogc.org/DRAFTS/20-002r1.html), but for where a client gets the tags: among the properties of the
