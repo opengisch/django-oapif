@@ -829,7 +829,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             rows = collection.model._base_manager.filter(pk=item.pk)
             if (saved := rows.values_list(collection.id_field, flat=True).first()) is not None:
                 setattr(item, collection.id_field, saved)
-        location = request.build_absolute_uri(f"items/{collection._feature_id(item)}")
+        location = request.build_absolute_uri(f"items/{quote(collection._feature_id(item), safe='')}")
         item = collection.query(request, DEFAULT_CRS).filter(pk=item.pk).first()
         if item is None:
             # saved out of the rows the collection serves, such as out of the area of the user: Part 4 lets the

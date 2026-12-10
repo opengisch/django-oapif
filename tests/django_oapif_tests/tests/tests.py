@@ -3709,6 +3709,38 @@ class TestFeatureIds(TestCase):
         self.assertEqual(created["Location"], f"http://testserver{self.url}/{row.feature}")
         self.assertEqual(created.json()["id"], str(row.feature))
 
+    @isolate_apps("django_oapif_tests.tests")
+    def test_created_item_is_located_by_its_id_percent_encoded(self):
+        # a code, whose # cut the URL short
+        class Coded(models.Model):
+            class Meta:
+                app_label = "tests"
+
+            code = models.CharField(max_length=10)
+
+        class ByCode(AllowAnyCollection):
+            id_field = "code"
+
+            def save_model(self, request, obj, change):
+                obj.code = "A#1 b?"
+                super().save_model(request, obj, change)
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Coded)
+        collection = ByCode(Coded)
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            created = self.client.post(
+                f"{collections_url}/{collection.id}/items",
+                versioned_feature(),
+                headers=headers,
+                content_type="application/json",
+            )
+            located = self.client.get(created["Location"])
+
+        self.assertEqual(created["Location"], f"http://testserver{collections_url}/{collection.id}/items/A%231%20b%3F")
+        self.assertEqual((located.status_code, located.json()["id"]), (200, "A#1 b?"))
+
     def test_created_item_saved_on_no_row_is_located_by_its_own_id(self):
         # save_model() keeping it for review, rather than saving it: refreshed from no row, a server error
         def keep_for_review(request, obj, change):
