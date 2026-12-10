@@ -1,11 +1,13 @@
 import datetime
 import decimal
+import io
 import json
 import logging
 import re
 import threading
 import time
 import uuid
+from contextlib import redirect_stdout
 from html.parser import HTMLParser
 from typing import Annotated
 from unittest import skipIf, skipUnless
@@ -49,10 +51,12 @@ from ninja.errors import HttpError, ValidationError as NinjaValidationError
 from ninja.orm.factory import factory
 from ninja.responses import NinjaJSONEncoder
 from pydantic import AfterValidator, ValidationError as PydanticValidationError
+from pygeofilter import ast
 
 from django_oapif import OAPIF, jsonfg
 from django_oapif.auth import DjangoAuth
 from django_oapif.collections import writes_curves
+from django_oapif.cql2 import parse, parser
 from django_oapif.crs import CRS, CRS84_SRID
 from django_oapif.geojson import CircularString, Coordinate2D
 from django_oapif.handler import (
@@ -3298,14 +3302,35 @@ class TestFilter(TestCase):
             (f"S_CONTAINS({self.GENEVA},geom)", ["c"]),
             (f"S_DISJOINT(geom,{self.ZURICH})", ["a", "c", "d"]),
             (f"NOT S_INTERSECTS(geom,{self.ZURICH})", ["a", "c", "d"]),
+            # tagged with Z, as CQL2 lets them, with an elevation
+            ("S_INTERSECTS(geom,POLYGON Z((6 46.1 1,6.3 46.1 1,6.3 46.3 1,6 46.3 1,6 46.1 1)))", ["c"]),
+            ("S_INTERSECTS(geom,MULTIPOLYGON Z(((6 46.1 1,6.3 46.1 1,6.3 46.3 1,6 46.3 1,6 46.1 1))))", ["c"]),
         ))
         self.assert_matches(
             (
                 ("S_INTERSECTS(geom,POINT(2600000 1200000))", ["d"]),
+                ("S_INTERSECTS(geom,POINT Z(2600000 1200000 540))", ["d"]),
+                ("S_INTERSECTS(geom,MULTIPOINT Z((2600000 1200000 540),(2683000 1248000 400)))", ["b", "d"]),
                 ("S_INTERSECTS(geom,BBOX(2590000,1190000,2610000,1210000))", ["d"]),
             ),
             **{"filter-crs": crs_2056},
         )
+
+    def test_geometries_print_nothing(self):
+        # the parser of pygeofilter printed these two, to the output of the server
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assert_matches(
+                (("S_INTERSECTS(geom,MULTIPOINT((2600000 1200000),(2683000 1248000)))", ["b", "d"]),),
+                **{"filter-crs": crs_2056},
+            )
+            response = self.get("S_INTERSECTS(geom,SRID=2056;POINT(2600000 1200000))")
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(
+            response.json()["detail"],
+            "Invalid filter: The geometries of a filter are in its filter-crs, and take no SRID",
+        )
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_spatial_literals_follow_their_reprojected_edges(self):
         # reprojected along their edges, as a bbox is: the point just inside the south edge of this box used to be
@@ -3332,6 +3357,62 @@ class TestFilter(TestCase):
 
     def test_filter_and_bbox_both_apply(self):
         self.assertEqual(self.matches("field_int >= 1", bbox="8.4,47.3,8.7,47.5"), ["b"])
+
+    def test_boolean_literals(self):
+        # a condition in CQL2, and the filter of a rule-based renderer with an ELSE rule, which QGIS sends when
+        # selecting features by clicking
+        everything = ["a", "b", "c", "d"]
+        self.assert_matches((
+            ("TRUE", everything),
+            ("true", everything),
+            ("(TRUE)", everything),
+            ("((TRUE))", everything),
+            ("FALSE", []),
+            ("(FALSE)", []),
+            ("NOT TRUE", []),
+            ("NOT FALSE", everything),
+            ("TRUE AND field_int = 1", ["a"]),
+            # not an empty Q(), which Django would drop from the OR
+            ("TRUE OR field_int = 1", everything),
+            ("FALSE OR field_int = 1", ["a"]),
+            ("FALSE AND field_int = 1", []),
+            ("NOT (FALSE OR field_int = 1)", ["b", "d"]),
+            ("INCLUDE", everything),
+            ("EXCLUDE", []),
+            ("(field_int) = 1", ["a"]),
+            ("field_bool = FALSE", ["b"]),
+        ))
+        self.assertEqual(self.matches("TRUE", bbox="8.4,47.3,8.7,47.5"), ["b"])
+
+    def test_true_adds_no_condition(self):
+        # not even pk IS NOT NULL, which would leave out the rows of a view without a key
+        queries = {}
+        for filter_expr in ("TRUE", "NOT FALSE", "TRUE OR field_int = 1", None):
+            with CaptureQueriesContext(connection) as captured:
+                params = {} if filter_expr is None else {"filter": filter_expr}
+                self.client.get(f"{collections_url}/tests.point_2056_10fields/items", params)
+            queries[filter_expr] = [query["sql"] for query in captured.captured_queries]
+
+        for filter_expr in ("TRUE", "NOT FALSE", "TRUE OR field_int = 1"):
+            with self.subTest(filter=filter_expr):
+                self.assertEqual(queries[filter_expr], queries[None])
+
+    def test_names_may_start_with_a_boolean_literal(self):
+        for name in ("true_north", "falsehood", "trueValue", "TRUE1", "true.x"):
+            with self.subTest(name=name):
+                self.assertEqual(parse(f"{name} = TRUE"), ast.Equal(ast.Attribute(name), True))
+
+    def test_names_may_be_a_single_letter(self):
+        for name in ("x", "Z"):
+            with self.subTest(name=name):
+                self.assertEqual(parse(f"{name} IS NULL"), ast.IsNull(ast.Attribute(name), False))
+
+    def test_the_parser_logs_no_conflict(self):
+        # pygeofilter has lark log at the debug level, and the grammar leaves the one on ")" on purpose
+        parser.cache_clear()
+        with self.assertNoLogs("lark", logging.DEBUG):
+            parser()
+            self.assertEqual(logging.getLogger("lark").level, logging.DEBUG)
 
     def test_pages_keep_the_filter(self):
         page = self.get("field_int >= 1", limit=1).json()
@@ -3374,11 +3455,31 @@ class TestFilter(TestCase):
             ("point__field_str_0 = 'x'", "tests.layerwithforeignkey", {}),
             ("point LIKE 'a%'", "tests.layerwithforeignkey", {}),
             ("S_INTERSECTS(geom,BBOX(0,0,1,1))", "tests.nogeom_10fields", {}),
+            # expressions that are not conditions, unlike a boolean literal
+            ("5", "tests.point_2056_10fields", {}),
+            ("field_int", "tests.point_2056_10fields", {}),
+            ("field_bool", "tests.point_2056_10fields", {}),
+            ("'abc'", "tests.point_2056_10fields", {}),
+            ("TRUE TRUE", "tests.point_2056_10fields", {}),
         ):
             with self.subTest(filter=filter_expr, collection=collection):
                 response = self.get(filter_expr, collection, **params)
 
                 self.assertEqual(response.status_code, 400, response.content)
+
+    def test_an_expression_is_not_a_condition(self):
+        for filter_expr, message in (
+            ("5", "5"),
+            ("field_bool", "the property 'field_bool'"),
+            ("CASEI(field_str_0)", "CASEI(the property 'field_str_0')"),
+            (self.GENEVA, "a geometry"),
+            (f"field_int = 1 AND {self.ZURICH}", "a geometry"),
+        ):
+            with self.subTest(filter=filter_expr):
+                response = self.get(filter_expr)
+
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(response.json()["detail"], f"Invalid filter: Expected a condition, not {message}")
 
     def test_only_cql2_text_is_accepted(self):
         response = self.get("field_int = 1", **{"filter-lang": "cql2-json"})

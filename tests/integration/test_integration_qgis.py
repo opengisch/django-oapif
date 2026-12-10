@@ -11,9 +11,11 @@ from qgis.core import (
     QgsExpressionContext,
     QgsExpressionContextUtils,
     QgsFeature,
+    QgsFeatureRequest,
     QgsNetworkAccessManager,
     QgsPoint,
     QgsProject,
+    QgsRectangle,
     QgsVectorDataProvider,
     QgsVectorLayer,
     QgsWkbTypes,
@@ -240,6 +242,40 @@ class TestStack(unittest.TestCase):
 
                 self.assertEqual(filtered, expected)
                 self.assertTrue(any("filter=" in url for url in requested), requested)
+
+    def test_selecting_with_a_constant_filter(self):
+        # the select tool adds the filter of the renderer to its request, which is TRUE for a rule-based renderer
+        # with an ELSE rule, and QGIS sends it as filter=TRUE
+        requested = []
+
+        def record(reply):
+            requested.append(reply.request().url().toString())
+
+        manager = QgsNetworkAccessManager.instance()
+        manager.finished.connect(record)
+        self.addCleanup(manager.finished.disconnect, record)
+
+        uri = QgsDataSourceUri()
+        uri.setParam("service", "wfs")
+        uri.setParam("typename", "tests.point_2056_10fields")
+        uri.setParam("url", ROOT_URL)
+        # in the CRS of the layer
+        rect = QgsRectangle(2508500, 1152000, 2510000, 1153500)
+        # each from a layer of its own, as a layer keeps the features it downloaded
+        layer = QgsVectorLayer(uri.uri(), "point", "OAPIF")
+        self.assertTrue(layer.isValid())
+        expected = {feature["id"] for feature in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect))}
+        layer = QgsVectorLayer(uri.uri(), "point", "OAPIF")
+        self.assertTrue(layer.isValid())
+
+        requested.clear()
+        request = QgsFeatureRequest().setFilterRect(rect).setFilterExpression("TRUE")
+        selected = {feature["id"] for feature in layer.getFeatures(request)}
+        QCoreApplication.processEvents()
+
+        self.assertTrue(expected)
+        self.assertEqual(selected, expected)
+        self.assertTrue(any("filter=TRUE" in url for url in requested), requested)
 
     def curve_layer(self, url: str = ROOT_URL, **params) -> QgsVectorLayer:
         uri = QgsDataSourceUri()

@@ -26,7 +26,8 @@
 //
 // The cql2_text grammar of pygeofilter, with the fixes of geopython/pygeofilter#170, #171 and #172 until a release
 // has them. The bbox alternative of the spatial predicates is left out: a bbox is a literal already, and lark
-// reported the conflict of the two.
+// reported the conflict of the two. A boolean literal is a condition too, which pygeofilter does not parse either,
+// and a geometry can be tagged with Z.
 // ------------------------------------------------------------------------------
 
 ?start: condition
@@ -69,6 +70,10 @@
           | "EXCLUDE"i                                                       -> exclude
           | spatial_predicate
           | temporal_predicate
+          // a boolean literal, as booleanPrimary of the CQL2 BNF allows: through expression, as lark otherwise reports
+          // a reduce/reduce collision with "(" expression ")" of atom. The shift/reduce conflict this leaves on ")" is
+          // resolved by shifting, after which a parenthesised expression can still become a condition
+          | expression                                                       -> boolean_predicate
 
 
 ?temporal_predicate: expression _binary_temporal_predicate_func expression -> binary_temporal_predicate
@@ -139,7 +144,8 @@ envelope: "ENVELOPE"i "(" number number number number ")"
 
 bbox: "BBOX"i "(" full_number "," full_number "," full_number "," full_number ("," full_number "," full_number)? ")"
 
-BOOLEAN.2: ( "TRUE"i | "FALSE"i)
+// not the start of a name, such as true_north
+BOOLEAN.2: /(?i:TRUE|FALSE)(?![a-zA-Z_:0-9.])/
 
 DOUBLE_QUOTED: "\"" /.*?/ "\""
 // CQL2 escapes a quote as '' or \'
@@ -151,12 +157,23 @@ DATETIME: /[0-9]{4}-?[0-1][0-9]-?[0-3][0-9][T ][0-2][0-9]:?[0-5][0-9]:?[0-5][0-9
 ?interval: "INTERVAL" "("  "'" DATETIME "'" "," "'" DATETIME "'" ")"
 ?date: "DATE" "(" "'" DATE "'" ")"
 
-attribute: /[a-zA-Z][a-zA-Z_:0-9.]+/
+attribute: /[a-zA-Z][a-zA-Z_:0-9.]*/
          | DOUBLE_QUOTED
 
 
 // NAME: /[a-z_]+/
 %import .wkt.ewkt_geometry
+
+// the geometries of pygeofilter, with the Z that CQL2 lets them take before their coordinates, which they have
+// three of then
+%override wkt__point: "POINT" "Z"? "(" wkt__coordinate ")"
+%override wkt__linestring: "LINESTRING" "Z"? "(" wkt__coordinate_list ")"
+%override wkt__polygon: "POLYGON" "Z"? "(" wkt__coordinate_lists ")"
+%override wkt__multipoint: "MULTIPOINT" "Z"? "(" wkt__coordinate_list ")"                                    -> wkt__multipoint
+                         | "MULTIPOINT" "Z"? "(" "(" wkt__coordinate ")" ( "," "(" wkt__coordinate ")" )* ")" -> wkt__multipoint_2
+%override wkt__multilinestring: "MULTILINESTRING" "Z"? "(" wkt__coordinate_lists ")"
+%override wkt__multipolygon: "MULTIPOLYGON" "Z"? "(" "(" wkt__coordinate_lists ")" ( "," "(" wkt__coordinate_lists ")" )* ")"
+%override wkt__geometrycollection: "GEOMETRYCOLLECTION" "Z"? "(" wkt__geometry ( "," wkt__geometry )* ")"
 
 // %import common.CNAME -> NAME
 %import common.INT
