@@ -348,11 +348,15 @@ def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, i
     404 or a 403 before a 412, and before the content is read. A collection may require it, so that no write
     overwrites a change its client did not read.
     """
-    if not collection.etag_field:
-        return
     if (header := request.headers.get("If-Match")) is None:
         if collection.if_match_required:
             raise HttpError(428, "This collection requires If-Match, with the entity tag of the feature as read")
+        return
+    if not collection.etag_field:
+        # a feature without an entity tag matches none, but the bare * (RFC 9110 13.1.1): a client sending a tag it was
+        # not given would overwrite a change it did not read
+        if parse_etags(header) != ["*"]:
+            raise HttpError(412, "The features of this collection have no entity tag, which If-Match could match")
         return
     # parsed by Django, which keeps the quotes: unquoted for the strong tags only, a weak one never matching them, but
     # "*", an ordinary tag, which is not the bare wildcard * that RFC 9110 has

@@ -134,9 +134,11 @@ class ParcelCollection(OapifCollection):
   that read the tags in `/items`, such as QGIS, without them: with `if_match_required`, their writes are refused.
 - A `PUT`, `PATCH` or `DELETE` with an `If-Match` header is refused with a `412 Precondition Failed` when none of its
   entity tags is the one of the feature, nor the bare `*`: the feature has changed since the client read it. A weak
-  tag, `W/"…"`, never matches, nor does `"*"`, an ordinary tag. With `if_match_required`, which takes an `etag_field`, a
-  write without the header is refused with a `428 Precondition Required`. The header is evaluated once the feature is
-  found and the write allowed, a `404` or a `403` coming first, and before the content is read.
+  tag, `W/"…"`, never matches, nor does `"*"`, an ordinary tag. A collection without `etag_field`, whose features have
+  no entity tag, refuses any `If-Match` but `*`, as RFC 9110 does: the tag of the client is none the server gave. With
+  `if_match_required`, which takes an `etag_field`, a write without the header is refused with a
+  `428 Precondition Required`. The header is evaluated once the feature is found and the write allowed, a `404` or a
+  `403` coming first, and before the content is read.
 - [`check_if_match()`](#hooks) evaluates the header, with its strong tags unquoted but `"*"`, and `["*"]` for the bare
   `*`. A write runs in a transaction from the lookup of its feature to its save, in which the default locks the row
   before it compares its tag: of two writes with the same tag, the second waits for the first, then is refused. A

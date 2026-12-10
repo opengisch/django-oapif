@@ -4038,21 +4038,40 @@ class TestEtags(TestCase):
     def test_collection_without_the_attributes_is_unchanged(self):
         point = Point_2056_10fields.objects.create(geom="SRID=2056;POINT(2600000 1200000)")
         url = f"{collections_url}/tests.point_2056_10fields/items/{point.pk}"
-        stale = headers | {"If-Match": '"stale"'}
 
         read = self.client.get(url)
         changed = self.client.patch(
-            url, {"type": "Feature", "properties": {"field_str_0": "x"}}, headers=stale, content_type="application/json"
+            url,
+            {"type": "Feature", "properties": {"field_str_0": "x"}},
+            headers=headers,
+            content_type="application/json",
         )
-        deleted = self.client.delete(url, headers=stale)
         schema = self.client.get(f"{collections_url}/tests.point_2056_10fields/schema").json()["properties"]
 
         self.assertEqual((read.status_code, read.json()["id"]), (200, str(point.pk)))
-        self.assertEqual((changed.status_code, deleted.status_code), (200, 200))
+        self.assertEqual(changed.status_code, 200)
         self.assertNotIn("ETag", read.headers)
         self.assertNotIn("ETag", changed.headers)
         self.assertEqual(schema["id"]["x-ogc-role"], "id")
         self.assertNotIn("etag", [prop.get("x-ogc-role") for prop in schema.values()])
+
+    def test_if_match_of_a_collection_without_etags_matches_any_feature_only(self):
+        # a tag the client was never given was ignored, and its write overwrote changes it had not read
+        point = Point_2056_10fields.objects.create(geom="SRID=2056;POINT(2600000 1200000)")
+        url = f"{collections_url}/tests.point_2056_10fields/items/{point.pk}"
+        change = {"type": "Feature", "properties": {"field_str_0": "x"}}
+
+        def write(method, if_match):
+            request_headers = headers | {"If-Match": if_match}
+            if method == "delete":
+                return self.client.delete(url, headers=request_headers)
+            return getattr(self.client, method)(url, change, headers=request_headers, content_type="application/json")
+
+        stale = [write(method, '"stale"').status_code for method in ("patch", "delete")]
+        anything = write("patch", "*")
+
+        self.assertEqual((stale, anything.status_code), ([412, 412], 200))
+        self.assertEqual(Point_2056_10fields.objects.get(pk=point.pk).field_str_0, "x")
 
     def test_an_item_is_served_with_its_etag(self):
         requests = [{"headers": {"Accept": "application/geo+json"}}, {"data": {"profile": "jsonfg"}}]
@@ -4204,7 +4223,7 @@ class TestEtags(TestCase):
 
         self.assertEqual((refused.status_code, anything.status_code), (409, 409))
         self.assertEqual(calls, [(self.version.pk, ["a", 'W/"b"', "c", '"*"']), (self.version.pk, ["*"])])
-        self.assertEqual((absent.status_code, untagged.status_code), (200, 200))
+        self.assertEqual((absent.status_code, untagged.status_code), (200, 412))
 
     @isolate_apps("django_oapif_tests.tests")
     def test_if_match_is_evaluated_on_a_view_whose_rows_cannot_be_locked(self):
