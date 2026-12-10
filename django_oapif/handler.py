@@ -865,7 +865,11 @@ class OapifCollection[M: Model]:
             field.verbose_name = name.replace("_", " ")
         if isinstance(field, GeometryField):
             return {"title": title_if_lower(field.verbose_name), "format": geometry_format(field)}
-        python_type, info = get_schema_field(field, optional=True)
+        if (id_field := self.reference_id_fields().get(name)) is not None:
+            # a foreign key served as the id_field of the row it references, which filters compare it with
+            python_type, info = self._reference_property(name, id_field, "__all__", "forbid")
+        else:
+            python_type, info = get_schema_field(field, optional=True)
         namespace = {"__module__": __name__, "__annotations__": {"value": python_type}, "value": info}
         schema = type("PropertySchema", (Schema,), namespace).model_json_schema(
             by_alias=False, schema_generator=NinjaGenerateJsonSchema

@@ -3762,6 +3762,19 @@ class TestFeatureIds(TestCase):
         self.assertEqual((versioned["x-ogc-role"], versioned["x-ogc-collectionId"]), ("reference", "tests.versioned"))
         self.assertEqual((queryable["type"], queryable["format"]), ("string", "uuid"))
 
+    def test_reference_queryable_left_out_of_the_properties_follows_the_id_field(self):
+        # described by its key, an integer, that a filter compared with the UUIDs of the features
+        collection = oapif.collections["tests.layerwithversionedreference"]
+        url = f"{collections_url}/tests.layerwithversionedreference/queryables"
+
+        with (
+            patch.object(collection, "exclude", ("versioned",)),
+            patch.object(collection, "get_queryables", lambda request: ("id", "versioned")),
+        ):
+            queryable = self.client.get(url).json()["properties"]["versioned"]
+
+        self.assertEqual((queryable["type"], queryable["format"]), ("string", "uuid"))
+
     def test_filters_compare_a_reference_with_the_id_field(self):
         # as QGIS filters the children of a feature in a relation editor, by the id it read: compared with the key of
         # the version, it matched none
