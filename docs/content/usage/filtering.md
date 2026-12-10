@@ -29,13 +29,14 @@ not supported.
 
 | Conformance class             | Expressions                                                                          |
 |-------------------------------|--------------------------------------------------------------------------------------|
-| Basic CQL2                    | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, `TRUE`, `FALSE`, `INCLUDE`, `EXCLUDE`, `DATE('…')`, `TIMESTAMP('…')` |
+| Basic CQL2                    | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, `TRUE`, `FALSE`, `DATE('…')`, `TIMESTAMP('…')` |
 | Advanced comparison operators | `[NOT] LIKE`, `[NOT] BETWEEN`, `[NOT] IN`                                            |
 | Case-insensitive comparison   | `CASEI(…)`, with `=`, `<>`, `LIKE` and `IN`                                          |
 | Basic spatial functions       | `S_INTERSECTS`, with `POINT`, `LINESTRING`, `POLYGON`, their multi-parts and `BBOX`  |
 
-`S_DISJOINT`, `S_CONTAINS`, `S_WITHIN`, `S_TOUCHES`, `S_CROSSES`, `S_OVERLAPS` and `S_EQUALS` are accepted as well.
-Arithmetic, and the temporal and array functions, are not supported.
+`S_DISJOINT`, `S_CONTAINS`, `S_WITHIN`, `S_TOUCHES`, `S_CROSSES`, `S_OVERLAPS` and `S_EQUALS` are accepted as well,
+and so are `INCLUDE` and `EXCLUDE`, the `TRUE` and `FALSE` of ECQL, which are not part of CQL2. Arithmetic, and the
+temporal and array functions, are not supported.
 
 Comparisons follow the three-valued logic of CQL2: a comparison with a null value is neither true nor false, and
 neither is its negation. `NOT (floors = 3)` does not match the buildings whose `floors` is null, just as QGIS
