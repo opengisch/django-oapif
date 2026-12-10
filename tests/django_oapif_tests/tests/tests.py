@@ -3359,6 +3359,19 @@ class TestFilter(TestCase):
         ))
         self.assertEqual(self.matches("TRUE", bbox="8.4,47.3,8.7,47.5"), ["b"])
 
+    def test_true_adds_no_condition(self):
+        # not even pk IS NOT NULL, which would leave out the rows of a view without a key
+        queries = {}
+        for filter_expr in ("TRUE", "NOT FALSE", "TRUE OR field_int = 1", None):
+            with CaptureQueriesContext(connection) as captured:
+                params = {} if filter_expr is None else {"filter": filter_expr}
+                self.client.get(f"{collections_url}/tests.point_2056_10fields/items", params)
+            queries[filter_expr] = [query["sql"] for query in captured.captured_queries]
+
+        for filter_expr in ("TRUE", "NOT FALSE", "TRUE OR field_int = 1"):
+            with self.subTest(filter=filter_expr):
+                self.assertEqual(queries[filter_expr], queries[None])
+
     def test_pages_keep_the_filter(self):
         page = self.get("field_int >= 1", limit=1).json()
         next_url = next(link["href"] for link in page["links"] if link["rel"] == "next")

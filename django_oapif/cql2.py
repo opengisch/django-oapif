@@ -55,9 +55,10 @@ SPATIAL = {
 MIRRORED = {"lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte", "contains": "within", "within": "contains"}
 # a bool is an int, and a datetime a date
 LITERALS = (str, int, float, date)
-# the lookups of TRUE and FALSE. Q() would not do for MATCH_ALL: Django drops an empty Q when combining, so TRUE OR x
-# would only match x
-MATCH_ALL = Q(pk__isnull=False)
+# the lookups of TRUE and FALSE, which Django leaves out of the SQL, or makes it return no row without a query. Q()
+# would not do for MATCH_ALL: Django drops an empty Q when combining, so TRUE OR x would only match x. Nor would
+# pk IS NOT NULL, which leaves out the rows of a view without a key
+MATCH_ALL = ~Q(pk__in=[])
 MATCH_NONE = Q(pk__in=[])
 
 
