@@ -9,7 +9,7 @@ from django.contrib.gis.geos import GEOSException, GEOSGeometry
 from django.contrib.gis.geos.libgeos import geos_version_tuple
 from django.core.exceptions import FieldError, ValidationError as DjangoValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import transaction
+from django.db import router as db_router, transaction
 from django.db.models import ForeignKey, Model, QuerySet
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
@@ -363,9 +363,12 @@ def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, i
 def write_transaction(collection: OapifCollection) -> AbstractContextManager:
     """
     The transaction of a write of an item, from its lookup to its save, when the collection has entity tags: the one
-    check_if_match() compares, and locks the row of, has to stay that of the row the write replaces.
+    check_if_match() compares, and locks the row of, has to stay that of the row the write replaces. On the database
+    the model is written to, which a router may choose, and the lock takes.
     """
-    return transaction.atomic() if collection.etag_field else nullcontext()
+    return (
+        transaction.atomic(using=db_router.db_for_write(collection.model)) if collection.etag_field else nullcontext()
+    )
 
 
 def with_etag(collection: OapifCollection, response: HttpResponse, item: Model | None) -> HttpResponse:
