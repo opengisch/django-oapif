@@ -538,9 +538,15 @@ class OapifCollection[M: Model]:
         """
         readonly_types = (GeneratedField, FileField)
         readonly_fields = {f.name for f in self.model._meta.get_fields() if isinstance(f, readonly_types)}
-        # the server's to keep: an id_field left out of a PUT would otherwise take its default, a fresh id
-        readonly_fields.update(name for name in (self.id_field, self.etag_field) if name)
         return tuple(set(self.readonly_fields) | readonly_fields)
+
+    def _readonly_fields(self, request: HttpRequest) -> tuple[str, ...]:
+        """
+        The fields not accepted in writes: those of `get_readonly_fields()`, and the `id_field` and the `etag_field`,
+        the server's to keep whatever an override returns, as one without super() would: an id_field left out of a PUT
+        would take its default, a fresh id.
+        """
+        return (*self.get_readonly_fields(request), *(name for name in (self.id_field, self.etag_field) if name))
 
     def save_model(self, _request: HttpRequest, obj: M, _change: bool) -> None:
         """Given a model instance save it to the database."""
@@ -762,13 +768,13 @@ class OapifCollection[M: Model]:
         return python_type, field
 
     def get_feature_input_schema(self, request: HttpRequest) -> type[Feature]:
-        fields = without(self.get_fields(request), self.get_exclude(request), self.get_readonly_fields(request))
+        fields = without(self.get_fields(request), self.get_exclude(request), self._readonly_fields(request))
         PropertiesSchema = self.get_properties_schema(fields)
         GeometrySchema = self.get_geometry_schema()
         return Feature[GeometrySchema, PropertiesSchema]
 
     def get_feature_patch_schema(self, request: HttpRequest) -> type[FeaturePatch]:
-        fields = without(self.get_fields(request), self.get_exclude(request), self.get_readonly_fields(request))
+        fields = without(self.get_fields(request), self.get_exclude(request), self._readonly_fields(request))
         PropertiesSchema = self.get_properties_schema(fields)
         GeometrySchema = self.get_geometry_schema()
         return FeaturePatch[GeometrySchema, PatchSchema[PropertiesSchema]]
@@ -816,7 +822,7 @@ class OapifCollection[M: Model]:
             etag_props["x-ogc-role"] = "etag"
 
         # served but not written, which QGIS makes read-only fields of
-        for field_name in self.get_readonly_fields(request):
+        for field_name in self._readonly_fields(request):
             if field_name in schema["properties"]:
                 schema["properties"][field_name]["readOnly"] = True
 

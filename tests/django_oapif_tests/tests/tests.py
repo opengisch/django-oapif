@@ -3684,6 +3684,30 @@ class TestFeatureIds(TestCase):
         self.assertEqual(created.status_code, 422)
         self.assertEqual((properties["feature"]["readOnly"], properties["tag"]["readOnly"]), (True, True))
 
+    def test_the_id_and_the_etag_stay_read_only_whatever_the_hook_returns(self):
+        # an override as the Django admin has them, without super(), made them writable: a PUT leaving the id out gave
+        # it its default, a fresh one
+        collection = oapif.collections["tests.versioned"]
+        url = f"{self.url}/{self.feature}"
+
+        with patch.object(collection, "get_readonly_fields", lambda request, obj=None: ()):
+            put = self.client.put(url, versioned_feature(name="v3"), headers=headers, content_type="application/json")
+            written = [
+                self.client.patch(
+                    url,
+                    versioned_feature(**{name: str(uuid.uuid4())}),
+                    headers=headers,
+                    content_type="application/json",
+                )
+                for name in ("feature", "tag")
+            ]
+            properties = self.client.get(f"{collections_url}/tests.versioned/schema").json()["properties"]
+
+        self.assertEqual(put.status_code, 200)
+        self.assertEqual(Versioned.objects.get(feature=self.feature, current=True).name, "v3")
+        self.assertEqual([response.status_code for response in written], [422, 422])
+        self.assertEqual((properties["feature"]["readOnly"], properties["tag"]["readOnly"]), (True, True))
+
     def test_created_item_is_located_by_the_id_field(self):
         created = self.client.post(
             self.url, versioned_feature(name="new"), headers=headers, content_type="application/json"
