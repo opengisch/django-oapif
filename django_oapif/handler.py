@@ -293,9 +293,9 @@ class OapifCollection[M: Model]:
             segments, as PostGIS does.
         id_field:
             A model field served as the feature id instead of the primary key, such as an id that the versions of a
-            feature share, read-only: not a relation, and not null. The collection must keep its values unique among the rows of
-            `get_queryset(request)`: they are not checked, and a duplicate makes `/items/{id}` fail. A foreign key to
-            its model is served as that field of the row it references.
+            feature share, read-only: not a relation, and not null. The collection must keep its values unique among
+            the rows of `get_queryset(request)`: they are not checked, and a duplicate makes `/items/{id}` fail. A
+            foreign key to its model is served as that field of the row it references.
         etag_field:
             A char, text, UUID or integer field of the model whose value is the entity tag of a feature, such as the id
             of its version: sent in the `ETag` header, served read-only among the properties, and evaluated against
@@ -627,9 +627,8 @@ class OapifCollection[M: Model]:
         try:
             # in a savepoint, which the refusal rolls back to, rather than the transaction of the write
             with transaction.atomic(using=using):
-                self.model._base_manager.db_manager(using).select_for_update().filter(pk=obj.pk).values_list(
-                    "pk"
-                ).first()
+                rows = self.model._base_manager.db_manager(using).select_for_update().filter(pk=obj.pk)
+                rows.values_list("pk").first()
         except NotSupportedError:
             with connections[using].cursor() as cursor:
                 cursor.execute(
