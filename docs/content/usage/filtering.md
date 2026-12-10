@@ -40,6 +40,9 @@ compared once converted: `floors = '3'` is `floors = 3`, and a boolean property 
 and so are `INCLUDE` and `EXCLUDE`, the `TRUE` and `FALSE` of ECQL, which are not part of CQL2. Arithmetic, and the
 temporal and array functions, are not supported.
 
+A geometry can be tagged with `Z`, as in `POINT Z(7.44 46.95 540)`. The spatial functions compare the geometries
+in 2D, leaving out their elevations.
+
 Comparisons follow the three-valued logic of CQL2: a comparison with a null value is neither true nor false, and
 neither is its negation. `NOT (floors = 3)` does not match the buildings whose `floors` is null, just as QGIS
 would not.

@@ -100,6 +100,7 @@ Please report anything that breaks in the [issues](https://github.com/opengisch/
 - A `bbox`, and the geometries of a `filter`, in a CRS other than the storage one, such as CRS84, are reprojected along their edges. Only their corners were, so across Switzerland a box missed features up to 2.6 km inside its edges, and returned others as far outside them.
 - A `filter` that is or contains a boolean literal, such as the `filter=TRUE` that QGIS sends when selecting features of a layer whose rule-based renderer has an `ELSE` rule, is accepted. It was refused with a `400`, so selecting by click failed. `INCLUDE` and `EXCLUDE` work as well, which were parsed but refused.
 - A `filter` on a property whose name starts with `true` or `false`, such as `true_north`, or is a single letter, such as `x`, is accepted. It was refused with a `400` unless the name was double-quoted.
+- The geometries of a `filter` can be tagged with `Z`, as in `POINT Z(7.44 46.95 540)`, which CQL2 allows. They were refused with a `400`.
 - A [foreign key](fields/foreign-keys.md) is refused with a `422` when it references a row that its `limit_choices_to` excludes, as the Django admin and `full_clean()` refuse it. Writes ignored it, and took any row the key could otherwise reference.
 - An anonymous write no longer needs the CSRF token of Django, which guards the writes of a session: `DjangoAuth` refused it with a `403`, even in a collection that lets anyone write, such as [`AllowAnyCollection`](api.md#django_oapif.AllowAnyCollection).
 

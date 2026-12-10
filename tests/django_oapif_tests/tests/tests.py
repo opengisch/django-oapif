@@ -3300,10 +3300,15 @@ class TestFilter(TestCase):
             (f"S_CONTAINS({self.GENEVA},geom)", ["c"]),
             (f"S_DISJOINT(geom,{self.ZURICH})", ["a", "c", "d"]),
             (f"NOT S_INTERSECTS(geom,{self.ZURICH})", ["a", "c", "d"]),
+            # tagged with Z, as CQL2 lets them, with an elevation
+            ("S_INTERSECTS(geom,POLYGON Z((6 46.1 1,6.3 46.1 1,6.3 46.3 1,6 46.3 1,6 46.1 1)))", ["c"]),
+            ("S_INTERSECTS(geom,MULTIPOLYGON Z(((6 46.1 1,6.3 46.1 1,6.3 46.3 1,6 46.3 1,6 46.1 1))))", ["c"]),
         ))
         self.assert_matches(
             (
                 ("S_INTERSECTS(geom,POINT(2600000 1200000))", ["d"]),
+                ("S_INTERSECTS(geom,POINT Z(2600000 1200000 540))", ["d"]),
+                ("S_INTERSECTS(geom,MULTIPOINT Z((2600000 1200000 540),(2683000 1248000 400)))", ["b", "d"]),
                 ("S_INTERSECTS(geom,BBOX(2590000,1190000,2610000,1210000))", ["d"]),
             ),
             **{"filter-crs": crs_2056},
