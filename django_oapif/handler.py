@@ -327,6 +327,7 @@ class OapifCollection[M: Model]:
         # the collections registered with this one, which OAPIF sets: those of the models its foreign keys reference
         # tell which keys are served as an id_field
         self.collections: dict[str, OapifCollection] = {}
+        self._properties_schemas: dict[tuple, type[Schema]] = {}
 
         model_fields = model._meta.get_fields()
 
@@ -702,6 +703,29 @@ class OapifCollection[M: Model]:
         *,
         extra: ExtraValues = "forbid",
     ) -> type[Schema]:
+        # the foreign keys served as the id_field of the rows they reference
+        id_fields = {
+            field_name: id_field
+            for field_name, id_field in self.reference_id_fields().items()
+            if properties_fields == "__all__" or field_name in properties_fields
+        }
+        # built once for each of its arguments: ninja caches a model schema by its base class too, the new one each
+        # build makes, and would keep one more with every request
+        key = tuple(value if isinstance(value, str) else tuple(value) for value in (properties_fields, optional_fields))
+        key += (extra, tuple(id_fields.items()))
+        if (schema := self._properties_schemas.get(key)) is None:
+            schema = self._properties_schemas[key] = self._build_properties_schema(
+                properties_fields, optional_fields, extra, id_fields
+            )
+        return schema
+
+    def _build_properties_schema(
+        self,
+        properties_fields: tuple[str, ...] | Literal["__all__"],
+        optional_fields: tuple[str, ...] | Literal["__all__"],
+        extra: ExtraValues,
+        id_fields: dict[str, ModelField],
+    ) -> type[Schema]:
         # ninja caches model schemas by model, name and fields, but not by config: were the name the
         # same for every extra behaviour, the output schema built by a GET would be handed to the next
         # POST, which would then silently drop unknown properties instead of rejecting them
@@ -733,12 +757,11 @@ class OapifCollection[M: Model]:
             serialize = field_serializer(*temporal, when_used="json-unless-none", check_fields=False)
             body["serialize_temporal"] = serialize(DjangoJSONEncoder().default)
         schema = new_class(name, (ModelSchema,), exec_body=lambda namespace: namespace.update(body))
-        # the foreign keys served as the id_field of the rows they reference, which query() annotates: declared again
-        # on a subclass, where they keep their position, as ninja would warn of them declared along Meta.fields
+        # the references, which query() annotates: declared again on a subclass, where they keep their position, as
+        # ninja would warn of them declared along Meta.fields
         references = {
             field_name: self._reference_property(field_name, id_field, optional_fields, extra)
-            for field_name, id_field in self.reference_id_fields().items()
-            if properties_fields == "__all__" or field_name in properties_fields
+            for field_name, id_field in id_fields.items()
         }
         if references:
             schema = create_model(name, __base__=schema, __module__=__name__, **references)

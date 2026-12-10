@@ -46,6 +46,7 @@ from django_oapif_tests.tests.models import (
 from django_oapif_tests.tests.oapif import oapif
 from ninja import Schema
 from ninja.errors import HttpError, ValidationError as NinjaValidationError
+from ninja.orm.factory import factory
 from ninja.responses import NinjaJSONEncoder
 from pydantic import AfterValidator, ValidationError as PydanticValidationError
 
@@ -806,6 +807,18 @@ class TestSchema(TestCase):
             },
             collection["links"],
         )
+
+    def test_schemas_are_built_once(self):
+        # ninja cached the model schema of the properties by its base class too, new with every build: it kept one more
+        # with every request
+        url = f"{collections_url}/tests.point_2056_10fields/schema"
+        self.client.get(url)
+        cached = len(factory.schemas)
+
+        for _ in range(3):
+            self.client.get(url)
+
+        self.assertEqual(len(factory.schemas), cached)
 
     def test_every_property_has_a_type(self):
         # Part 5 requires one of every property but the geometry, and QGIS makes no field of a property without
