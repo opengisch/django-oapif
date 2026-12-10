@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import cache, reduce
 from operator import and_, or_
+from threading import Lock
 
 from django.contrib.gis.db.models import GeometryField
 from django.contrib.gis.geos import GEOSException, GEOSGeometry, Polygon
@@ -86,6 +87,9 @@ class Transformer(cql2_text.CQLTransformer):
         return ast.Include(not_=not value)
 
 
+LARK_LOGGER_LOCK = Lock()
+
+
 @cache
 def parser() -> Lark:
     # the grammars it imports are the ones of pygeofilter
@@ -93,13 +97,17 @@ def parser() -> Lark:
     with open(os.path.join(os.path.dirname(__file__), "cql2.lark")) as file:
         grammar = file.read()
     # pygeofilter has lark log at the debug level, which would report the shift/reduce conflict on ")" that the
-    # grammar leaves on purpose
-    level = logger.level
-    logger.setLevel(logging.INFO)
-    try:
-        return Lark(grammar, parser="lalr", maybe_placeholders=False, transformer=Transformer(), import_paths=[parsers])
-    finally:
-        logger.setLevel(level)
+    # grammar leaves on purpose. The level is the one of every lark parser of the process, so the threads of the first
+    # requests take turns, lest one of them restores the level another one set
+    with LARK_LOGGER_LOCK:
+        level = logger.level
+        logger.setLevel(max(level, logging.INFO))
+        try:
+            return Lark(
+                grammar, parser="lalr", maybe_placeholders=False, transformer=Transformer(), import_paths=[parsers]
+            )
+        finally:
+            logger.setLevel(level)
 
 
 def parse(text: str):

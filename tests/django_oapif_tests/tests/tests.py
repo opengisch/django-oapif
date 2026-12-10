@@ -53,6 +53,7 @@ from pydantic import AfterValidator, ValidationError as PydanticValidationError
 from django_oapif import OAPIF, jsonfg
 from django_oapif.auth import DjangoAuth
 from django_oapif.collections import writes_curves
+from django_oapif.cql2 import parser
 from django_oapif.crs import CRS, CRS84_SRID
 from django_oapif.geojson import CircularString, Coordinate2D
 from django_oapif.handler import (
@@ -3371,6 +3372,13 @@ class TestFilter(TestCase):
         for filter_expr in ("TRUE", "NOT FALSE", "TRUE OR field_int = 1"):
             with self.subTest(filter=filter_expr):
                 self.assertEqual(queries[filter_expr], queries[None])
+
+    def test_the_parser_logs_no_conflict(self):
+        # pygeofilter has lark log at the debug level, and the grammar leaves the one on ")" on purpose
+        parser.cache_clear()
+        with self.assertNoLogs("lark", logging.DEBUG):
+            parser()
+            self.assertEqual(logging.getLogger("lark").level, logging.DEBUG)
 
     def test_pages_keep_the_filter(self):
         page = self.get("field_int >= 1", limit=1).json()
