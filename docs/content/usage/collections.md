@@ -127,32 +127,39 @@ class ParcelCollection(OapifCollection):
 - A [foreign key](../fields/foreign-keys.md) to a model whose collections have an `id_field` is served as that field of
   the row it references, written as it, and filtered by it.
 - The value of `etag_field` makes the entity tag of a feature in each of its representations, which RFC 9110 requires to
-  differ, as their bytes do: the value, a dot, and the name of the representation, `geojson`, `jsonfg`, `arrow` or
-  `html`, such as `"7f3c9a2e-….jsonfg"` for a UUID read in JSON-FG. The tag is in the `ETag` header of a `GET` of the
-  feature, its HTML page too, and of the response to a `POST`, `PUT` or `PATCH`, strong and quoted, and in the property
-  `etag_property`, `etag` by default, of every feature, those of `/items` too, as the header of the same representation
-  has it. That property is a string, read-only, served whatever `fields` and `exclude` leave out, and the schema gives
-  it the `etag` role, which is no role of [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a proposal, for a
-  client to find it. It is refused in writes, as the other read-only properties are.
+  differ, as their bytes do: `<value>.<format>.<crs>`, then `.linear` for GeoJSON asked for with `linearize=true`. The
+  format is `geojson`, `jsonfg`, `arrow` or `html`, and the CRS that of the coordinates of the response, the one asked
+  for with `crs`: `crs84` for CRS84, the default, or the code of an EPSG CRS, such as `2056`. A UUID read in JSON-FG in
+  the default CRS is tagged `"7f3c9a2e-….jsonfg.crs84"`, and in GeoJSON in EPSG:2056 with its curves linearized
+  `"7f3c9a2e-….geojson.2056.linear"`. The HTML page is tagged by the CRS asked for too, in which it reads its features,
+  and never linearizes them. The tag is in the `ETag` header of a `GET` of the feature and of the response to a `POST`,
+  `PUT` or `PATCH`, strong and quoted, and of its HTML page, weak, `W/"…"`, as its links echo the URL it is asked with,
+  whose other parameters change its bytes too. It is in the property `etag_property`, `etag` by default, of every
+  feature, those of `/items` too, as the header of the same representation has it. That property is a string, read-only,
+  served whatever `fields` and `exclude` leave out, and the schema gives it the `etag` role, which is no role of
+  [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a proposal, for a client to find it. It is refused in
+  writes, as the other read-only properties are. The tag tells apart the format, the CRS and the linearization only: a
+  collection whose `get_fields()` or `get_exclude()` serve other properties to other requests, such as to other users,
+  sends other bytes under the same tag.
 - The `etag_field` keeps its own property, read-only, with its value and no role, unless `etag_property` is named as it,
   which then serves the tag in its place, and is described as the field in the [queryables](filtering.md#queryables),
   which filters compare with the value. No other field may be named as `etag_property`. The `etag_field` is a char,
   text, UUID or integer field, which the header and the property write alike, that cannot be null, and whose values are
   of the characters of an entity tag, printable ASCII but `"`: a header cannot quote a `"`, nor carry a line break, and
   sends other characters encoded, which no `If-Match` gives back. Nor does a value `*` match its own tags, such as
-  `"*.geojson"`, kept apart from the wildcard.
+  `"*.geojson.crs84"`, kept apart from the wildcard.
 - A `PUT`, `PATCH` or `DELETE` with an `If-Match` header is refused with a `412 Precondition Failed` when none of its
   entity tags is one of the feature, in any of its representations, nor the bare `*`: the feature has changed since the
-  client read it. The tag of the JSON-FG a client read matches its write in GeoJSON, and so does a tag that ends in no
-  suffix of a representation, taken as the value of `etag_field` itself: a value that ends in one, such as `v1.html`, is
-  sent with its suffix, as the server serves it, `"v1.html.geojson"`, or is read as `v1`. A weak tag, `W/"…"`, matches
-  as its strong one: compression, as Django's `GZipMiddleware` or nginx's `gzip` apply it, weakens the `ETag` of a
-  response. Apache's `mod_deflate` appends `-gzip` to the tag instead, which no feature then matches, unless
-  `DeflateAlterETag NoChange` keeps it. `"*"`, an ordinary tag, does not match as the wildcard. A collection without
-  `etag_field`, whose features have no entity tag, refuses any `If-Match` but `*`, as RFC 9110 does: the tag of the
-  client is none the server gave. With `if_match_required`, which takes an `etag_field`, a write without the header is
-  refused with a `428 Precondition Required`. The header is evaluated once the feature is found and the write allowed, a
-  `404` or a `403` coming first, and before the content is read.
+  client read it. The tag of any representation a client read, in any CRS, linearized or not, matches its write in
+  GeoJSON, and so does a tag that ends in no suffix, taken as the value of `etag_field` itself: a value that ends like
+  one, such as `v1.html.2056`, is sent with its suffix, as the server serves it, `"v1.html.2056.geojson.crs84"`, or is
+  read as `v1`. A weak tag, `W/"…"`, matches as its strong one: compression, as Django's `GZipMiddleware` or nginx's
+  `gzip` apply it, weakens the `ETag` of a response. Apache's `mod_deflate` appends `-gzip` to the tag instead, which no
+  feature then matches, unless `DeflateAlterETag NoChange` keeps it. `"*"`, an ordinary tag, does not match as the
+  wildcard. A collection without `etag_field`, whose features have no entity tag, refuses any `If-Match` but `*`, as RFC
+  9110 does: the tag of the client is none the server gave. With `if_match_required`, which takes an `etag_field`, a
+  write without the header is refused with a `428 Precondition Required`. The header is evaluated once the feature is
+  found and the write allowed, a `404` or a `403` coming first, and before the content is read.
 - [`check_if_match()`](#hooks) evaluates the header, with its tags unquoted, a weak one as its strong one, and without
   the suffix of their representation: the values of `etag_field` they are made of, which an override compares too. But
   `"*"`, and a tag of a value `*`, stay quoted, and `["*"]` is the bare `*`. A write runs in a transaction from the

@@ -61,6 +61,12 @@ class CRS:
     def uri_header(self) -> str:
         return f"<{self.uri()}>"
 
+    def token(self) -> str:
+        """The CRS as short as it is unambiguous, as entity tags name it: `crs84` for CRS84, the code of an EPSG one."""
+        if self.auth == "OGC" and self.srid == CRS84_SRID:
+            return "crs84"
+        return str(self.srid)
+
     def auth_code(self) -> str:
         """Authority code, as GeoArrow expects it in the CRS metadata of a geometry column."""
         if self.auth == "OGC" and self.srid == CRS84_SRID:

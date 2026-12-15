@@ -271,7 +271,8 @@ def reference_annotation(name: str) -> str:
 class Representation(StrEnum):
     """
     The representations of a feature, whose bytes differ, and so must their strong entity tags (RFC 9110 8.8.3.3): the
-    tag of a feature in each is the value of its `etag_field`, suffixed with the name of the representation.
+    tag of a feature in each is the value of its `etag_field`, suffixed with the name of the representation, and with
+    the CRS of its coordinates and the linearization of its curves, which change the bytes too.
     """
 
     GEOJSON = "geojson"
@@ -280,25 +281,34 @@ class Representation(StrEnum):
     HTML = "html"
 
 
-def entity_tag(value: Any, representation: str | None) -> str:
-    """The entity tag, unquoted, of a feature whose `etag_field` has `value`, in a representation."""
-    return f"{value}.{representation}" if representation else str(value)
+# the suffix of an entity tag, as etag_suffix() writes it, CRS.token() naming the CRS
+ETAG_SUFFIX = re.compile(rf"\.(?:{'|'.join(Representation)})\.(?:crs84|\d+)(?:\.linear)?$")
+
+
+def etag_suffix(representation: Representation, crs: CRS, linear: bool = False) -> str:
+    """
+    The suffix of the entity tags of the features of a response: its representation, the CRS of its coordinates, and
+    `linear` when it linearizes the curves, as in `geojson.2056.linear`.
+    """
+    return f"{representation}.{crs.token()}" + (".linear" if linear else "")
+
+
+def entity_tag(value: Any, suffix: str | None) -> str:
+    """The entity tag, unquoted, of a feature whose `etag_field` has `value`, with the suffix of a response."""
+    return f"{value}.{suffix}" if suffix else str(value)
 
 
 def etag_field_value(tag: str) -> str:
-    """The value of `etag_field` an unquoted entity tag is made of, in any representation: a tag of none is that value."""
-    for representation in Representation:
-        if tag.endswith(suffix := f".{representation}"):
-            return tag.removesuffix(suffix)
-    return tag
+    """The value of `etag_field` an unquoted entity tag of any response is made of: a tag without a suffix is it."""
+    return ETAG_SUFFIX.sub("", tag)
 
 
 def serialize_etag(value: str, info: SerializationInfo) -> str:
-    """The tag property in the representation its context names: a feature serialized without one serves the value."""
-    return entity_tag(value, (info.context or {}).get("representation"))
+    """The tag property with the suffix its context gives: a feature serialized without one serves the value."""
+    return entity_tag(value, (info.context or {}).get("etag_suffix"))
 
 
-# the tag property: the value of etag_field, of any type, served as a string in the representation of the serialization
+# the tag property: the value of etag_field, of any type, served as a string with the suffix of the response
 EtagProperty = Annotated[str, BeforeValidator(str), PlainSerializer(serialize_etag, return_type=str)]
 
 
@@ -341,8 +351,9 @@ class OapifCollection[M: Model]:
             field itself is served read-only among the properties.
         etag_property:
             With `etag_field`, the property that serves the entity tag of a feature, read-only, refused in writes:
-            the value of `etag_field`, suffixed with the representation, as in `"<value>.geojson"`. By default `etag`,
-            which no other field of the model may be named. Named as `etag_field`, it is served instead of that field.
+            the value of `etag_field`, suffixed as in the `ETag` header of the response, with its representation, its
+            CRS and the linearization of its curves, as in `"<value>.geojson.crs84"`. By default `etag`, which no other
+            field of the model may be named. Named as `etag_field`, it is served instead of that field.
         if_match_required:
             With `etag_field`, refuse a `PUT`, `PATCH` or `DELETE` without `If-Match` with a 428 Precondition Required.
     """
@@ -646,11 +657,12 @@ class OapifCollection[M: Model]:
         from the lookup of `obj` to its save or deletion.
 
         `etags` are the entity tags of the header, in order, unquoted, a weak one `W/"…"` as its strong one, and
-        `["*"]` for `*`, the bare wildcard. Each is the value of `etag_field` it is made of: the suffix of its
-        representation, such as `.geojson`, is removed, the tag of any representation of the current version matching
-        alike, and a tag without one is left as it is. A tag `"*"`, or one whose value is `*`, stays quoted, not to be
-        taken for the wildcard. RFC 9110 13.1.1 compares strong tags only, but compression, as Django's GZipMiddleware
-        or nginx apply it, weakens the tag of a response, which stays that of its representation.
+        `["*"]` for `*`, the bare wildcard. Each is the value of `etag_field` it is made of: its suffix, such as
+        `.geojson.crs84` or `.geojson.2056.linear`, is removed, the tag of any representation, CRS or linearization of
+        the current version matching alike, and a tag without one is left as it is. A tag `"*"`, or one whose value is
+        `*`, stays quoted, not to be taken for the wildcard. RFC 9110 13.1.1 compares strong tags only, but compression,
+        as Django's GZipMiddleware or nginx apply it, weakens the tag of a response, which stays that of its
+        representation, and the HTML page of a feature has a weak one.
 
         By default, it passes on `*` or on a tag equal to the value of `etag_field`, and raises a 412 Precondition
         Failed otherwise. It locks the row first, until the write commits: of two writes with the same tag, the second
@@ -815,7 +827,7 @@ class OapifCollection[M: Model]:
             field_name: self._reference_property(field_name, id_field, optional_fields, extra)
             for field_name, id_field in id_fields.items()
         }
-        # and the tag property of the features served, after the fields, or in the place of the etag_field it is named as
+        # and the tag property of the features served, after the fields, or in the place of the etag_field named as it
         if self.etag_field and extra != "forbid":
             alias = None if self.etag_property == self.etag_field else self.etag_field
             declared[self.etag_property] = (EtagProperty, Field(validation_alias=alias))
@@ -1113,7 +1125,7 @@ class OapifCollection[M: Model]:
         properties = []
         for row in rows:
             instance = PropertiesSchema.from_orm(row)
-            dumped = instance.model_dump(context={"representation": Representation.ARROW})
+            dumped = instance.model_dump(context={"etag_suffix": etag_suffix(Representation.ARROW, crs)})
             values = {name: str(value) if isinstance(value, UUID) else value for name, value in dumped.items()}
             if from_json:
                 for name, value in instance.model_dump(mode="json", include=from_json).items():
