@@ -53,7 +53,8 @@ of its fields, for instance.
 | `ordering`                | the model `Meta.ordering`, then the primary key                  | The order of the features.                                                                                                                                    |
 | `linearization_tolerance` | none, 32 segments a quarter of a circle                          | The largest distance between an arc and its segments when [curves are linearized](../fields/geometries.md#linearized-curves), in the unit of the storage CRS. |
 | `id_field`                | the primary key                                                  | A read-only field, not a relation and not null, served as the [feature id](#feature-ids-and-entity-tags) instead of the primary key.                          |
-| `etag_field`              | none                                                             | A char, text, UUID or integer field, the [entity tag](#feature-ids-and-entity-tags) of a feature, which writes send in `If-Match`.                            |
+| `etag_field`              | none                                                             | A char, text, UUID or integer field, whose value makes the [entity tags](#feature-ids-and-entity-tags) of a feature, which writes send in `If-Match`.         |
+| `etag_property`           | `etag`                                                           | With `etag_field`, the read-only property that serves the [entity tag](#feature-ids-and-entity-tags) of a feature, in each representation.                    |
 | `if_match_required`       | `False`                                                          | With `etag_field`, which it takes, writes without `If-Match` are refused with a `428 Precondition Required`.                                                  |
 
 A model with several geometry fields has to name one in `geometry_field`, and cannot be registered
@@ -125,32 +126,49 @@ class ParcelCollection(OapifCollection):
   gives it to a feature created, and a `PUT` leaving it out keeps it.
 - A [foreign key](../fields/foreign-keys.md) to a model whose collections have an `id_field` is served as that field of
   the row it references, written as it, and filtered by it.
-- The value of `etag_field` is the entity tag of a feature: in the `ETag` header of a `GET` of the feature, but for its
-  HTML page, and of the response to a `POST`, `PUT` or `PATCH`, strong and quoted, and among the properties of every
-  feature, those of `/items` too. It is a char, text, UUID or integer field, which the header and the property write
-  alike, that cannot be null, and whose values are of the characters of an entity tag, printable ASCII but `"`: a header
-  cannot quote a `"`, nor carry a line break, and sends other characters encoded, which no `If-Match` gives back. Nor
-  does a value `*` match its own tag, `"*"`, kept apart from the wildcard. It is read-only, and the schema gives it the
-  `etag` role, which is no role of [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a proposal, for a client
-  to find it. Leaving it out of the properties, with `fields` or `exclude`, leaves the clients that read the tags in
-  `/items`, such as QGIS, without them: with `if_match_required`, their writes are refused.
+- The value of `etag_field` makes the entity tag of a feature in each of its representations, which RFC 9110 requires to
+  differ, as their bytes do: `<value>.<format>.<crs>`, then `.linear` for GeoJSON asked for with `linearize=true`. The
+  format is `geojson`, `jsonfg`, `arrow` or `html`, and the CRS that of the coordinates of the response, the one asked
+  for with `crs`: `crs84` for CRS84, the default, or the code of an EPSG CRS, such as `2056`. A UUID read in JSON-FG in
+  the default CRS is tagged `"7f3c9a2e-….jsonfg.crs84"`, and in GeoJSON in EPSG:2056 with its curves linearized
+  `"7f3c9a2e-….geojson.2056.linear"`. The HTML page is tagged by the CRS asked for too, in which it reads its features,
+  and never linearizes them. The tag is in the `ETag` header of a `GET` of the feature and of the response to a `POST`,
+  `PUT` or `PATCH`, strong and quoted, and of its HTML page, weak, `W/"…"`, as its links echo the URL it is asked with,
+  whose other parameters change its bytes too. It is in the property `etag_property`, `etag` by default, of every
+  feature, those of `/items` too, as the header of the same representation has it. That property is a string, read-only,
+  served whatever `fields` and `exclude` leave out, and the schema gives it the `etag` role, which is no role of
+  [Part 5](https://docs.ogc.org/is/23-058r2/23-058r2.html) but a proposal, for a client to find it. It is refused in
+  writes, as the other read-only properties are. The tag tells apart the format, the CRS and the linearization only: a
+  collection whose `get_fields()` or `get_exclude()` serve other properties to other requests, such as to other users,
+  sends other bytes under the same tag.
+- The `etag_field` keeps its own property, read-only, with its value and no role, unless `etag_property` is named as it,
+  which then serves the tag in its place, and is described as the field in the [queryables](filtering.md#queryables),
+  which filters compare with the value. No other field may be named as `etag_property`. The `etag_field` is a char,
+  text, UUID or integer field, which the header and the property write alike, that cannot be null, and whose values are
+  of the characters of an entity tag, printable ASCII but `"`: a header cannot quote a `"`, nor carry a line break, and
+  sends other characters encoded, which no `If-Match` gives back. Nor does a value `*` match its own tags, such as
+  `"*.geojson.crs84"`, kept apart from the wildcard.
 - A `PUT`, `PATCH` or `DELETE` with an `If-Match` header is refused with a `412 Precondition Failed` when none of its
-  entity tags is the one of the feature, nor the bare `*`: the feature has changed since the client read it. A weak tag,
-  `W/"…"`, matches as its strong one: compression, as Django's `GZipMiddleware` or nginx's `gzip` apply it, weakens the
-  `ETag` of a response, and the tag is that of the version of the feature, the same in all its encodings, rather than of
-  their bytes, which RFC 9110 compares strong tags for. Apache's `mod_deflate` appends `-gzip` to the tag instead, which
-  no feature then matches, unless `DeflateAlterETag NoChange` keeps it. `"*"`, an ordinary tag, does not match as the
+  entity tags is one of the feature, in any of its representations, nor the bare `*`: the feature has changed since the
+  client read it. The tag of any representation a client read, in any CRS, linearized or not, matches its write in
+  GeoJSON, and so does a tag that ends in no suffix, taken as the value of `etag_field` itself: a value that ends like
+  one, such as `v1.html.2056`, is sent with its suffix, as the server serves it, `"v1.html.2056.geojson.crs84"`, or is
+  read as `v1`. A weak tag, `W/"…"`, matches as its strong one: compression, as Django's `GZipMiddleware` or nginx's
+  `gzip` apply it, weakens the `ETag` of a response. Apache's `mod_deflate` appends `-gzip` to the tag instead, which no
+  feature then matches, unless `DeflateAlterETag NoChange` keeps it. `"*"`, an ordinary tag, does not match as the
   wildcard. A collection without `etag_field`, whose features have no entity tag, refuses any `If-Match` but `*`, as RFC
   9110 does: the tag of the client is none the server gave. With `if_match_required`, which takes an `etag_field`, a
   write without the header is refused with a `428 Precondition Required`. The header is evaluated once the feature is
   found and the write allowed, a `404` or a `403` coming first, and before the content is read.
-- [`check_if_match()`](#hooks) evaluates the header, with its tags unquoted, a weak one as its strong one, but `"*"`,
-  and `["*"]` for the bare `*`. A write runs in a transaction from the lookup of its feature to its save, in which the
-  default locks the row before it compares its tag: of two writes with the same tag, the second waits for the first,
-  then is refused. A view that PostgreSQL cannot lock a row of, one that joins, groups or unites, such as those QGIS
-  projects edit through with `INSTEAD OF` triggers, takes an advisory lock of its key instead, which the writes of the
-  API wait for, but not the others. An override can refuse a write by an exception of its own, and takes the locks it
-  needs itself: the lookup takes none, which would come before those of `save_model()`.
+- [`check_if_match()`](#hooks) evaluates the header, with its tags unquoted, a weak one as its strong one, and without
+  the suffix of their representation: the values of `etag_field` they are made of, which an override compares too. But
+  `"*"`, and a tag of a value `*`, stay quoted, and `["*"]` is the bare `*`. A write runs in a transaction from the
+  lookup of its feature to its save, in which the default locks the row before it compares its tag: of two writes with
+  the same tag, the second waits for the first, then is refused. A view that PostgreSQL cannot lock a row of, one that
+  joins, groups or unites, such as those QGIS projects edit through with `INSTEAD OF` triggers, takes an advisory lock
+  of its key instead, which the writes of the API wait for, but not the others. An override can refuse a write by an
+  exception of its own, and takes the locks it needs itself: the lookup takes none, which would come before those of
+  `save_model()`.
 
 This follows the optimistic locking with entity tags of
 [Part 4](https://docs.ogc.org/DRAFTS/20-002r1.html), but for where a client gets the tags: among the properties of the
