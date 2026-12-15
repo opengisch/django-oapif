@@ -45,7 +45,7 @@ from django_oapif_tests.tests.models import (
     Point_2056_Empty,
     Versioned,
 )
-from django_oapif_tests.tests.oapif import oapif
+from django_oapif_tests.tests.oapif import VersionedCollection, oapif
 from ninja import Schema
 from ninja.errors import HttpError, ValidationError as NinjaValidationError
 from ninja.orm.factory import factory
@@ -3766,7 +3766,13 @@ class TestFeatureIds(TestCase):
                 self.assertEqual(response.json()["id"], str(self.feature))
                 self.assertEqual(
                     response.json()["properties"],
-                    {"id": version.pk, "feature": str(self.feature), "tag": str(version.tag), "name": name},
+                    {
+                        "id": version.pk,
+                        "feature": str(self.feature),
+                        "tag": str(version.tag),
+                        "name": name,
+                        "etag": f"{version.tag}.geojson",
+                    },
                 )
 
     def test_the_id_and_the_etag_are_kept_by_the_server(self):
@@ -4187,19 +4193,40 @@ class TestEtags(TestCase):
         self.assertEqual((stale, anything.status_code), ([412, 412], 200))
         self.assertEqual(Point_2056_10fields.objects.get(pk=point.pk).field_str_0, "x")
 
-    def test_an_item_is_served_with_its_etag(self):
-        requests = [{"headers": {"Accept": "application/geo+json"}}, {"data": {"profile": "jsonfg"}}]
+    def test_each_representation_has_an_etag_of_its_own(self):
+        # they had the same, which RFC 9110 forbids of strong tags of representations whose bytes differ
+        requests = {
+            "geojson": {"headers": {"Accept": "application/geo+json"}},
+            "jsonfg": {"data": {"profile": "jsonfg"}},
+        }
         if ARROW_AVAILABLE:
-            requests.append({"headers": {"Accept": "application/vnd.apache.arrow.stream"}})
-        for request in requests:
-            with self.subTest(**request):
-                response = self.client.get(self.url, **request)
+            requests["arrow"] = {"headers": {"Accept": "application/vnd.apache.arrow.stream"}}
+        for representation, request in requests.items():
+            with self.subTest(representation=representation):
+                item = self.client.get(self.url, **request)
+                items = self.client.get(f"{collections_url}/tests.versioned/items", **request)
 
-                self.assertEqual((response.status_code, response["ETag"]), (200, f'"{self.version.tag}"'))
-        # a page, which is never written back
+                if representation == "arrow":
+                    (properties,) = pa.ipc.open_stream(item.content).read_all().to_pylist()
+                    pages = pa.ipc.open_stream(items.content).read_all().to_pylist()
+                else:
+                    properties = item.json()["properties"]
+                    pages = [feature["properties"] for feature in items.json()["features"]]
+                tag = f"{self.version.tag}.{representation}"
+                self.assertEqual((item.status_code, item["ETag"]), (200, f'"{tag}"'))
+                self.assertEqual((properties["etag"], properties["tag"]), (tag, str(self.version.tag)))
+                self.assertEqual([(page["etag"], page["tag"]) for page in pages], [(tag, str(self.version.tag))])
+        # the page of the feature, as its header and its property have it, but for that of the items, which has none
         page = self.client.get(self.url, headers={"Accept": "text/html"})
-        self.assertEqual(page.status_code, 200)
-        self.assertNotIn("ETag", page.headers)
+        pages = self.client.get(f"{collections_url}/tests.versioned/items", headers={"Accept": "text/html"})
+        table = TableText()
+        table.feed(page.content.decode())
+        values = dict(table.rows[1:])
+        tag = f"{self.version.tag}.html"
+        self.assertEqual((page.status_code, page["ETag"]), (200, f'"{tag}"'))
+        self.assertEqual((values["etag"], values["tag"]), (tag, str(self.version.tag)))
+        self.assertEqual(pages.status_code, 200)
+        self.assertNotIn("ETag", pages.headers)
 
     def test_collections_configured_with_unusable_ids_or_etags_are_refused(self):
         # the header, str() of a date, would differ from the property: "2026-12-09 06:56:00+00:00", 2026-12-09T06:56:00Z
@@ -4227,9 +4254,15 @@ class TestEtags(TestCase):
         class IdentifiedByANullableField(AnonReadOnlyCollection):
             id_field = "name"
 
+        # its property would be served twice, the field and the tag
+        class TaggedAsAnotherField(AnonReadOnlyCollection):
+            etag_field = "tag"
+            etag_property = "name"
+
         for collection, model in (
             (TaggedByDate, LayerWithDate),
             (TaggedByANullableField, Versioned),
+            (TaggedAsAnotherField, Versioned),
             (RequiringIfMatch, LayerWithDate),
             (IdentifiedByAKey, LayerWithVersionedReference),
             (IdentifiedByAReverseRelation, Versioned),
@@ -4247,7 +4280,9 @@ class TestEtags(TestCase):
             headers=headers,
             content_type="application/json",
         )
-        self.assertEqual((created.status_code, created["ETag"]), (201, f'"{Versioned.objects.get(name="new").tag}"'))
+        new = Versioned.objects.get(name="new")
+        self.assertEqual((created.status_code, created["ETag"]), (201, f'"{new.tag}.geojson"'))
+        self.assertEqual(created.json()["properties"]["etag"], f"{new.tag}.geojson")
         for method in ("put", "patch"):
             with self.subTest(method=method):
                 read = self.client.get(self.url)["ETag"]
@@ -4256,21 +4291,82 @@ class TestEtags(TestCase):
 
                 version = Versioned.objects.get(feature=self.version.feature, current=True)
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response["ETag"], f'"{version.tag}"')
+                self.assertEqual(response["ETag"], f'"{version.tag}.geojson"')
                 self.assertNotEqual(response["ETag"], read)
-                self.assertEqual(response.json()["properties"]["tag"], str(version.tag))
+                properties = response.json()["properties"]
+                self.assertEqual((properties["etag"], properties["tag"]), (f"{version.tag}.geojson", str(version.tag)))
 
     def test_the_etag_is_a_read_only_property_of_every_feature(self):
         Versioned.objects.create(name="other")
 
         features = self.client.get(f"{collections_url}/tests.versioned/items").json()["features"]
-        tag = self.client.get(f"{collections_url}/tests.versioned/schema").json()["properties"]["tag"]
+        schema = self.client.get(f"{collections_url}/tests.versioned/schema").json()["properties"]
         written = self.write("patch", self.url, tag=str(uuid.uuid4()))
 
         tags = Versioned.objects.filter(current=True).values_list("tag", flat=True)
-        self.assertCountEqual([feature["properties"]["tag"] for feature in features], [str(tag) for tag in tags])
-        self.assertEqual((tag["x-ogc-role"], tag["readOnly"]), ("etag", True))
+        self.assertCountEqual(
+            [(feature["properties"]["etag"], feature["properties"]["tag"]) for feature in features],
+            [(f"{tag}.geojson", str(tag)) for tag in tags],
+        )
+        self.assertEqual(
+            {key: schema["etag"][key] for key in ("type", "readOnly", "x-ogc-role")},
+            {"type": "string", "readOnly": True, "x-ogc-role": "etag"},
+        )
+        # the etag_field keeps its property, without the role, and read-only
+        self.assertEqual((schema["tag"].get("x-ogc-role"), schema["tag"]["readOnly"]), (None, True))
         self.assertEqual(written.status_code, 422)
+
+    def test_the_etag_property_is_refused_in_writes(self):
+        # read-only, as the etag_field it is made of
+        written = [
+            self.write("post", f"{collections_url}/tests.versioned/items", name="new", etag="sent"),
+            self.write("put", self.url, name="replaced", etag="sent"),
+            self.write("patch", self.url, name="updated", etag="sent"),
+        ]
+
+        self.assertEqual([response.status_code for response in written], [422, 422, 422])
+        self.assertEqual(Versioned.objects.get(feature=self.version.feature, current=True).name, "v1")
+        self.assertFalse(Versioned.objects.filter(name="new").exists())
+
+    def test_if_match_takes_the_etag_of_any_representation(self):
+        # the tag of the JSON-FG a client read, to write GeoJSON
+        jsonfg = self.client.get(self.url, {"profile": "jsonfg"})["ETag"]
+
+        written = self.write("patch", self.url, jsonfg)
+        stale = self.write("patch", self.url, jsonfg)
+
+        self.assertEqual(jsonfg, f'"{self.version.tag}.jsonfg"')
+        self.assertEqual((written.status_code, stale.status_code), (200, 412))
+
+    def test_the_etag_property_can_be_named_as_the_etag_field(self):
+        # served in its place, rather than twice
+        class TaggedInPlace(VersionedCollection):
+            id = "tests.versioned_tagged_in_place"
+            etag_property = "tag"
+
+        collection = TaggedInPlace(Versioned)
+        url = f"{collections_url}/{collection.id}/items/{self.version.feature}"
+
+        with patch.dict(oapif.collections, {collection.id: collection}):
+            read = self.client.get(url)
+            schema = self.client.get(f"{collections_url}/{collection.id}/schema").json()["properties"]
+            queryables = self.client.get(f"{collections_url}/{collection.id}/queryables").json()["properties"]
+            written = self.write("patch", url, read["ETag"], name="v2")
+            refused = self.write("patch", url, name="v3", tag="sent")
+
+        tag = f"{self.version.tag}.geojson"
+        self.assertEqual(
+            (read["ETag"], list(read.json()["properties"])), (f'"{tag}"', ["id", "feature", "tag", "name"])
+        )
+        self.assertEqual(read.json()["properties"]["tag"], tag)
+        self.assertEqual(
+            {key: schema["tag"].get(key) for key in ("type", "format", "readOnly", "x-ogc-role")},
+            {"type": "string", "format": None, "readOnly": True, "x-ogc-role": "etag"},
+        )
+        # a filter compares the value of the field, which the queryables describe
+        self.assertEqual((queryables["tag"]["format"], queryables["tag"].get("x-ogc-role")), ("uuid", None))
+        # written with the tag in If-Match, and refused in the body, as the field was
+        self.assertEqual((written.status_code, refused.status_code), (200, 422))
 
     def test_if_match(self):
         cases = (
@@ -4286,6 +4382,14 @@ class TestEtags(TestCase):
             ('"*"', 412),
             # not an entity tag, which is quoted
             ("{}", 412),
+            # the tag of any representation of the feature
+            ('"{}.geojson"', 200),
+            ('W/"{}.jsonfg"', 200),
+            ('"{}.arrow"', 200),
+            ('"{}.html"', 200),
+            ('"stale.geojson"', 412),
+            # of a representation the feature has none of, which is left as it is
+            ('"{}.xml"', 412),
         )
         for method in ("put", "patch", "delete"):
             for if_match, status in cases:
@@ -4320,7 +4424,7 @@ class TestEtags(TestCase):
             tag = self.client.get(url)["ETag"]
             deleted = self.write("delete", url, f'"stale", {tag}')
 
-        self.assertEqual((tag, deleted.status_code), ('"v1,draft"', 200))
+        self.assertEqual((tag, deleted.status_code), ('"v1,draft.geojson"', 200))
 
     @modify_settings(MIDDLEWARE={"prepend": "django.middleware.gzip.GZipMiddleware"})
     def test_if_match_takes_back_an_etag_weakened_by_compression(self):
@@ -4331,7 +4435,7 @@ class TestEtags(TestCase):
 
         response = self.write("patch", self.url, tag)
 
-        self.assertEqual((tag, response.status_code), (f'W/"{self.version.tag}"', 200))
+        self.assertEqual((tag, response.status_code), (f'W/"{self.version.tag}.geojson"', 200))
 
     def test_if_match_can_be_required(self):
         with patch.object(oapif.collections["tests.versioned"], "if_match_required", True):
@@ -4366,14 +4470,16 @@ class TestEtags(TestCase):
             raise HttpError(409, "Refused by the collection")
 
         with patch.object(collection, "check_if_match", check_if_match):
-            refused = self.write("delete", self.url, '"a", W/"b" ,"c", "*"')
+            refused = self.write("delete", self.url, '"a", W/"b.jsonfg" ,"c.xml", "*", "*.geojson"')
             anything = self.write("delete", self.url, "*")
             absent = self.write("patch", self.url)
             with patch.object(collection, "etag_field", None):
                 untagged = self.write("patch", self.url, '"a"')
 
         self.assertEqual((refused.status_code, anything.status_code), (409, 409))
-        self.assertEqual(calls, [(self.version.pk, ["a", "b", "c", '"*"']), (self.version.pk, ["*"])])
+        # the values of the etag_field, a tag of no representation as it is, and neither "*" nor one of a value * the
+        # bare wildcard
+        self.assertEqual(calls, [(self.version.pk, ["a", "b", "c.xml", '"*"', '"*"']), (self.version.pk, ["*"])])
         self.assertEqual((absent.status_code, untagged.status_code), (200, 412))
 
     @isolate_apps("django_oapif_tests.tests")

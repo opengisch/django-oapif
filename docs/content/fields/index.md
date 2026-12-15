@@ -38,7 +38,8 @@ Read-only fields are served, but not written: the fields of files, generated fie
 [`id_field` and the `etag_field`](../usage/collections.md#feature-ids-and-entity-tags), and those listed in
 `readonly_fields`. A write that carries a read-only field, or a property that the collection does not have,
 is rejected with a `422 Unprocessable Content`, as is a write with an invalid value. A client that writes
-back a feature it has read has to leave out its read-only properties.
+back a feature it has read has to leave out its read-only properties, among them the property of its
+[entity tag](../usage/collections.md#feature-ids-and-entity-tags).
 
 The primary key of a `POST` is the one of the feature created, and defaults as the model defines it. A `POST` with
 the key of an existing feature is rejected with a `409 Conflict`. `PUT` and `PATCH` ignore the key: they always
@@ -75,7 +76,8 @@ role and its type as `format`:
 }
 ```
 
-A foreign key has the `reference` role, see [foreign keys](foreign-keys.md#schema).
+A foreign key has the `reference` role, see [foreign keys](foreign-keys.md#schema), and the property of the
+[entity tag](../usage/collections.md#feature-ids-and-entity-tags) the `etag` role.
 
 ### Choices
 

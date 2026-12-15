@@ -2,6 +2,7 @@ import json
 import re
 from copy import copy
 from datetime import date, datetime, time
+from enum import StrEnum
 from functools import cache, cached_property
 from types import NoneType, UnionType, new_class
 from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin, overload
@@ -55,7 +56,10 @@ from ninja.errors import HttpError, ValidationError
 from ninja.orm.fields import TYPES, get_schema_field, title_if_lower
 from ninja.schema import NinjaGenerateJsonSchema
 from pydantic import (
+    BeforeValidator,
     ConfigDict,
+    PlainSerializer,
+    SerializationInfo,
     TypeAdapter,
     ValidationError as PydanticValidationError,
     create_model,
@@ -264,6 +268,40 @@ def reference_annotation(name: str) -> str:
     return f"_oapif_ref_{name}"
 
 
+class Representation(StrEnum):
+    """
+    The representations of a feature, whose bytes differ, and so must their strong entity tags (RFC 9110 8.8.3.3): the
+    tag of a feature in each is the value of its `etag_field`, suffixed with the name of the representation.
+    """
+
+    GEOJSON = "geojson"
+    JSONFG = "jsonfg"
+    ARROW = "arrow"
+    HTML = "html"
+
+
+def entity_tag(value: Any, representation: str | None) -> str:
+    """The entity tag, unquoted, of a feature whose `etag_field` has `value`, in a representation."""
+    return f"{value}.{representation}" if representation else str(value)
+
+
+def etag_field_value(tag: str) -> str:
+    """The value of `etag_field` an unquoted entity tag is made of, in any representation: a tag of none is that value."""
+    for representation in Representation:
+        if tag.endswith(suffix := f".{representation}"):
+            return tag.removesuffix(suffix)
+    return tag
+
+
+def serialize_etag(value: str, info: SerializationInfo) -> str:
+    """The tag property in the representation its context names: a feature serialized without one serves the value."""
+    return entity_tag(value, (info.context or {}).get("representation"))
+
+
+# the tag property: the value of etag_field, of any type, served as a string in the representation of the serialization
+EtagProperty = Annotated[str, BeforeValidator(str), PlainSerializer(serialize_etag, return_type=str)]
+
+
 class OapifCollection[M: Model]:
     """
     Base class used to customize authorization and model operations.
@@ -297,9 +335,14 @@ class OapifCollection[M: Model]:
             the rows of `get_queryset(request)`: they are not checked, and a duplicate makes `/items/{id}` fail. A
             foreign key to its model is served as that field of the row it references.
         etag_field:
-            A char, text, UUID or integer field of the model whose value is the entity tag of a feature, such as the id
-            of its version: sent in the `ETag` header, served read-only among the properties, and evaluated against
-            the `If-Match` header of a `PUT`, `PATCH` or `DELETE` by `check_if_match()`.
+            A char, text, UUID or integer field of the model whose value makes the entity tags of a feature, such as the
+            id of its version: one for each representation, sent in the `ETag` header and served in `etag_property`,
+            and evaluated against the `If-Match` header of a `PUT`, `PATCH` or `DELETE` by `check_if_match()`. The
+            field itself is served read-only among the properties.
+        etag_property:
+            With `etag_field`, the property that serves the entity tag of a feature, read-only, refused in writes:
+            the value of `etag_field`, suffixed with the representation, as in `"<value>.geojson"`. By default `etag`,
+            which no other field of the model may be named. Named as `etag_field`, it is served instead of that field.
         if_match_required:
             With `etag_field`, refuse a `PUT`, `PATCH` or `DELETE` without `If-Match` with a 428 Precondition Required.
     """
@@ -316,6 +359,7 @@ class OapifCollection[M: Model]:
     linearization_tolerance: float | None = None
     id_field: str | None = None
     etag_field: str | None = None
+    etag_property: str = "etag"
     if_match_required: bool = False
 
     def __init__(self, model: type[M]) -> None:
@@ -383,6 +427,13 @@ class OapifCollection[M: Model]:
                 f"The etag_field '{self.etag_field}' of {model} is not a char, text, UUID or integer field that cannot "
                 "be null."
             )
+        # a property of that name would be served twice, the field and the tag
+        if self.etag_field and self.etag_property != self.etag_field:
+            names = {field.name for field in model_fields if not isinstance(field, (ManyToOneRel, ManyToManyRel))}
+            if self.etag_property in names:
+                raise ImproperlyConfigured(
+                    f"The etag_property '{self.etag_property}' of {model} is a field other than its etag_field."
+                )
         if self.if_match_required and not self.etag_field:
             raise ImproperlyConfigured(f"The collection of {model} requires If-Match, but has no etag_field.")
 
@@ -595,9 +646,11 @@ class OapifCollection[M: Model]:
         from the lookup of `obj` to its save or deletion.
 
         `etags` are the entity tags of the header, in order, unquoted, a weak one `W/"…"` as its strong one, and
-        `["*"]` for `*`, the bare wildcard. A tag `"*"` stays quoted, not to be taken for it. RFC 9110 13.1.1 compares
-        strong tags only, but compression, as Django's GZipMiddleware or nginx apply it, weakens the tag of a response,
-        and the tag is that of the version of the feature, the same in all its encodings, rather than of their bytes.
+        `["*"]` for `*`, the bare wildcard. Each is the value of `etag_field` it is made of: the suffix of its
+        representation, such as `.geojson`, is removed, the tag of any representation of the current version matching
+        alike, and a tag without one is left as it is. A tag `"*"`, or one whose value is `*`, stays quoted, not to be
+        taken for the wildcard. RFC 9110 13.1.1 compares strong tags only, but compression, as Django's GZipMiddleware
+        or nginx apply it, weakens the tag of a response, which stays that of its representation.
 
         By default, it passes on `*` or on a tag equal to the value of `etag_field`, and raises a 412 Precondition
         Failed otherwise. It locks the row first, until the write commits: of two writes with the same tag, the second
@@ -758,12 +811,16 @@ class OapifCollection[M: Model]:
         schema = new_class(name, (ModelSchema,), exec_body=lambda namespace: namespace.update(body))
         # the references, which query() annotates: declared again on a subclass, where they keep their position, as
         # ninja would warn of them declared along Meta.fields
-        references = {
+        declared = {
             field_name: self._reference_property(field_name, id_field, optional_fields, extra)
             for field_name, id_field in id_fields.items()
         }
-        if references:
-            schema = create_model(name, __base__=schema, __module__=__name__, **references)
+        # and the tag property of the features served, after the fields, or in the place of the etag_field it is named as
+        if self.etag_field and extra != "forbid":
+            alias = None if self.etag_property == self.etag_field else self.etag_field
+            declared[self.etag_property] = (EtagProperty, Field(validation_alias=alias))
+        if declared:
+            schema = create_model(name, __base__=schema, __module__=__name__, **declared)
         return schema
 
     def _reference_property(
@@ -839,9 +896,15 @@ class OapifCollection[M: Model]:
         if (id_props := schema["properties"].get(self.id_field or self.opts.pk.name)) is not None:
             id_props["x-ogc-role"] = "id"
         # not a role of OGC API - Features Part 5, but a proposal: where a client finds the entity tag of each feature
-        # it reads, to send in If-Match, rather than in the ETag of a GET of each
-        if self.etag_field and (etag_props := schema["properties"].get(self.etag_field)) is not None:
-            etag_props["x-ogc-role"] = "etag"
+        # it reads, to send in If-Match, rather than in the ETag of a GET of each. A string, whatever the type of the
+        # etag_field, which it replaces when named as it
+        if self.etag_field:
+            schema["properties"][self.etag_property] = {
+                "title": "Entity tag",
+                "type": "string",
+                "readOnly": True,
+                "x-ogc-role": "etag",
+            }
 
         # served but not written, which QGIS makes read-only fields of
         for field_name in self._readonly_fields(request):
@@ -928,7 +991,9 @@ class OapifCollection[M: Model]:
         """
         queryables = self.get_queryables(request)
         schema = self.get_json_schema(request)
-        properties = {name: value for name, value in schema["properties"].items() if name in queryables}
+        # but the tag property, which filters do not compare: the etag_field it is named as is described by its field
+        tag = self.etag_property if self.etag_field else None
+        properties = {name: value for name, value in schema["properties"].items() if name in queryables and name != tag}
         # the queryables the features serve no property of, annotated by query() or left out of the fields:
         # described by their field, after the served ones
         if missing := [name for name in queryables if name not in properties]:
@@ -1048,7 +1113,8 @@ class OapifCollection[M: Model]:
         properties = []
         for row in rows:
             instance = PropertiesSchema.from_orm(row)
-            values = {name: str(value) if isinstance(value, UUID) else value for name, value in instance.dict().items()}
+            dumped = instance.model_dump(context={"representation": Representation.ARROW})
+            values = {name: str(value) if isinstance(value, UUID) else value for name, value in dumped.items()}
             if from_json:
                 for name, value in instance.model_dump(mode="json", include=from_json).items():
                     as_text = sources[name] == "json_text" and value is not None

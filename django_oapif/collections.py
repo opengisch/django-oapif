@@ -29,7 +29,15 @@ from django_oapif.geojson import (
     GenericFeaturePatch,
     JsonFgDocument,
 )
-from django_oapif.handler import ARROW_AVAILABLE, OapifCollection, ReprojectedExtent, parse_box2d
+from django_oapif.handler import (
+    ARROW_AVAILABLE,
+    OapifCollection,
+    Representation,
+    ReprojectedExtent,
+    entity_tag,
+    etag_field_value,
+    parse_box2d,
+)
 from django_oapif.html import HTML_MEDIA_TYPE, as_text, html_response, schema_properties
 from django_oapif.jsonfg import Profile
 from django_oapif.schema import (
@@ -153,15 +161,23 @@ def encoding_of(profile: Profile | None, linearize: bool) -> Profile | None:
     return Profile.RFC7946 if linearize else None
 
 
+def representation_of(geojson: Schema) -> Representation:
+    """The representation of a document of features, which their entity tags name: JSON-FG, or GeoJSON."""
+    return Representation.JSONFG if isinstance(geojson, JsonFgDocument) else Representation.GEOJSON
+
+
 def geojson_response(geojson: Schema, crs: CRS) -> HttpResponse:
     """
     Serialized by pydantic: returned as they are, ninja would validate the features all over again, and
     render them with json.dumps, which takes ten times as long.
     """
-    response = HttpResponse(geojson.model_dump_json(), content_type=GEOJSON_MEDIA_TYPE)
+    representation = representation_of(geojson)
+    response = HttpResponse(
+        geojson.model_dump_json(context={"representation": representation}), content_type=GEOJSON_MEDIA_TYPE
+    )
     response["Content-Crs"] = crs.uri_header()
     # the profile of the document, which Part 5 links from the response
-    profile = Profile.JSONFG if isinstance(geojson, JsonFgDocument) else Profile.RFC7946
+    profile = Profile.JSONFG if representation is Representation.JSONFG else Profile.RFC7946
     response["Link"] = f'<{profile.uri}>; rel="profile"'
     # the same URL serves GeoArrow too: a cache must not hand one encoding to a request for the other
     patch_vary_headers(response, ["Accept"])
@@ -368,13 +384,16 @@ def check_if_match_or_raise(collection: OapifCollection, request: HttpRequest, i
         if parse_if_match(header) != ["*"]:
             raise HttpError(412, "The features of this collection have no entity tag, which If-Match could match")
         return
-    # unquoted, a weak one as a strong one: compression weakens the tag of a response, which is that of the version of
-    # the feature rather than of the bytes of one of its encodings; but "*", an ordinary tag, which is not the bare
-    # wildcard * that RFC 9110 has
+    # unquoted, a weak one as a strong one, as compression weakens the tag of a response; and without the suffix of its
+    # representation, as the value of etag_field, which the tags of every representation of the feature are made of.
+    # But "*", an ordinary tag, and the tag of a value *, stay quoted: neither is the bare wildcard * of RFC 9110
     etags = []
     for tag in parse_if_match(header):
         tag = tag.removeprefix("W/")
-        etags.append(tag if tag in ("*", '"*"') else tag[1:-1])
+        if tag != "*":
+            tag = etag_field_value(tag[1:-1])
+            tag = '"*"' if tag == "*" else tag
+        etags.append(tag)
     collection.check_if_match(request, item, etags)
 
 
@@ -389,11 +408,22 @@ def write_transaction(collection: OapifCollection) -> AbstractContextManager:
     )
 
 
-def with_etag(collection: OapifCollection, response: HttpResponse, item: Model | None) -> HttpResponse:
-    """A response about an item, with its entity tag when the collection has some: strong, and quoted."""
+def with_etag(
+    collection: OapifCollection, response: HttpResponse, item: Model | None, representation: Representation
+) -> HttpResponse:
+    """
+    A response about an item, in a representation, with the entity tag of the item in it when the collection has some:
+    strong, and quoted.
+    """
     if collection.etag_field and item is not None:
-        response["ETag"] = f'"{getattr(item, collection.etag_field)}"'
+        response["ETag"] = f'"{entity_tag(getattr(item, collection.etag_field), representation)}"'
     return response
+
+
+def feature_response(request: HttpRequest, collection: OapifCollection, item: Model) -> HttpResponse:
+    """The response to a write, the item as saved, in CRS84, with the entity tag of its representation."""
+    feature = collection.model_to_feature(request, item)
+    return with_etag(collection, geojson_response(feature, DEFAULT_CRS), item, representation_of(feature))
 
 
 def served_key(collection: OapifCollection, item: Model, field: ForeignKey) -> Any:
@@ -715,7 +745,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             profile=encoding,
         )
         if html:
-            geojson = json.loads(feature_collection.model_dump_json())
+            geojson = json.loads(feature_collection.model_dump_json(context={"representation": Representation.HTML}))
             properties = list(geojson["features"][0]["properties"]) if geojson["features"] else []
             # the id of the features already: id_field, or the primary key
             id_name = collection.id_field or collection.opts.pk.name
@@ -796,21 +826,23 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             raise AuthorizationError()
         if arrow:
             stream = collection.queryset_to_arrow_stream(request, query.filter(pk=item.pk), crs)
-            return with_etag(collection, arrow_response(stream, crs), item)
+            return with_etag(collection, arrow_response(stream, crs), item, Representation.ARROW)
         feature = collection.model_to_feature(request, item, crs=crs, profile=encoding)
         if html:
-            geojson = json.loads(feature.model_dump_json())
+            geojson = json.loads(feature.model_dump_json(context={"representation": Representation.HTML}))
             context = {
                 "collection": collection,
                 "feature": geojson,
                 "properties": [(name, as_text(value)) for name, value in geojson["properties"].items()],
                 "geojson": geojson if collection.geometry_field and crs == DEFAULT_CRS else None,
             }
-            return html_response(request, "item.html", context, title=title)
+            return with_etag(
+                collection, html_response(request, "item.html", context, title=title), item, Representation.HTML
+            )
         # a curve, of any column
         if asks_geojson and isinstance(feature, JsonFgDocument):
             return curves_not_acceptable(request)
-        return with_etag(collection, geojson_response(feature, crs), item)
+        return with_etag(collection, geojson_response(feature, crs), item, representation_of(feature))
 
     @router.post(
         "/{collection_id}/items",
@@ -855,9 +887,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
             response = HttpResponse(status=201)
         else:
             # in JSON-FG for a curve, which ninja would take for GeoJSON
-            response = with_etag(
-                collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item
-            )
+            response = feature_response(request, collection, item)
             response.status_code = 201
         response["Location"] = location
         return response
@@ -924,7 +954,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         if item is None:
             # the change took it out of the rows the collection serves
             return HttpResponse(status=204)
-        return with_etag(collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item)
+        return feature_response(request, collection, item)
 
     @router.patch(
         "/{collection_id}/items/{item_id}",
@@ -967,7 +997,7 @@ def create_collections_router(collections: dict[str, OapifCollection], *, title:
         if item is None:
             # the change took it out of the rows the collection serves
             return HttpResponse(status=204)
-        return with_etag(collection, geojson_response(collection.model_to_feature(request, item), DEFAULT_CRS), item)
+        return feature_response(request, collection, item)
 
     @router.delete("/{collection_id}/items/{item_id}", operation_id="delete_collection_item")
     def delete_item(
